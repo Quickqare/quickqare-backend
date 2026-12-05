@@ -113,6 +113,15 @@ const serviceSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Per-service pricing overrides — when set (non-null), these take
+    // precedence over AdminSetting.pricing for THIS service only.
+    // null (default) = fall back to the global setting.
+    // taxPercent is the service's GST %: a cart mixing rates is taxed line by
+    // line (utils/pricing.js blendTaxPercent).
+    platformFeePercent: { type: Number, default: null, min: 0, max: 100 },
+    platformFeeFlatInr: { type: Number, default: null, min: 0 },
+    taxPercent:         { type: Number, default: null, min: 0, max: 100 },
+
     commissionPercent: {
       type: Number,
       default: 20,

@@ -1,6 +1,7 @@
 const Service = require("../models/service.model");
 const Category = require("../models/Category");
 const SubCategory = require("../models/SubCategory");
+const { getServiceTaxRates } = require("../utils/pricing");
 
 /* =====================================================
    CREATE SERVICE (ADMIN - PRODUCTION)
@@ -102,6 +103,37 @@ exports.getServices = async (req, res) => {
     res.status(500).json({
       success: false,
       message: err.message,
+    });
+  }
+};
+
+/* =====================================================
+   GET SERVICE GST RATES (PUBLIC)
+   GET /api/services/tax-rates?ids=<id>,<id>,...
+   The GST % each service is actually taxed at — its own rate, else the global
+   default — so checkout can show the bill the server will charge. A service
+   id that is not found is simply left out (the caller uses defaultTaxPercent).
+===================================================== */
+exports.getTaxRates = async (req, res) => {
+  try {
+    const ids = String(req.query.ids || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean)
+      .slice(0, 100);
+
+    const { defaultTaxPercent, rates } = await getServiceTaxRates(ids);
+
+    res.json({
+      success: true,
+      defaultTaxPercent,
+      rates: Object.fromEntries(rates),
+    });
+  } catch (err) {
+    console.error("Get service tax rates error:", err);
+    res.status(500).json({
+      success: false,
+      message: "Unable to load tax rates",
     });
   }
 };

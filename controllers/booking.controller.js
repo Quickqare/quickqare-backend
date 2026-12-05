@@ -30,6 +30,9 @@ const {
 const {
   calculatePricing,
   getPricingSettings,
+  getServicePricingSettings,
+  getServiceTaxRates,
+  getBookingTaxPercent,
   getMehendiPricingRuleKey,
   getMehendiHandsPriceWithSettings,
 } = require("../utils/pricing");
@@ -651,11 +654,31 @@ exports.createBooking = async (req, res) => {
       /* =====================
          PRICE CALCULATION
       ===================== */
-      const pricingSettings = await getPricingSettings();
+      // Platform fee: the primary service's override if set, otherwise the
+      // global default.
+      const _primaryServiceDoc = finalPrimaryService
+        ? await require("../models/service.model").findById(finalPrimaryService).lean()
+        : null;
+      const pricingSettings = await getServicePricingSettings(_primaryServiceDoc);
+      // GST is per service: each line carries its own rate (service override,
+      // else the global default) and a cart that mixes rates is taxed line by
+      // line — see blendTaxPercent in utils/pricing.js. The rate each line was
+      // taxed at is frozen onto it below.
+      const { defaultTaxPercent, rates: serviceTaxRates } = await getServiceTaxRates(
+        bookingServices.map((item) => item.serviceId)
+      );
+      const taxedServices = bookingServices.map((item) => ({
+        ...item,
+        taxPercent: serviceTaxRates.get(String(item.serviceId)) ?? defaultTaxPercent,
+      }));
       const pricing = calculatePricing({
       baseAmount,
       discount: discountAmount,
       pricing: pricingSettings,
+      taxLines: taxedServices.map((item) => ({
+        amount: item.lineTotal,
+        taxPercent: item.taxPercent,
+      })),
     });
 
     const scheduledStartAt = buildDateTime(scheduledDate, scheduledTime);
@@ -700,7 +723,7 @@ exports.createBooking = async (req, res) => {
 
     const bookingPayload = {
       user: req.user._id,
-      services: bookingServices,
+      services: taxedServices,
       primaryService: finalPrimaryService,
       serviceCategory:
         typeof serviceCategory === "string" && serviceCategory.trim()
@@ -2692,19 +2715,22 @@ exports.getEstimate = async (req, res) => {
     const booking = await Booking.findOne({
       _id: req.params.bookingId,
       user: req.user._id,
-    }).select("estimateItems estimateTotal estimateStatus estimateSubmittedAt estimatePayment");
+    }).select("estimateItems estimateTotal estimateStatus estimateSubmittedAt estimatePayment primaryService serviceId services.serviceId");
 
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
     if (booking.estimateStatus === "none" || !booking.estimateItems?.length) {
       return res.status(404).json({ success: false, message: "No estimate available for this booking" });
     }
 
+    // GST follows the booking's service (its own rate, else the global one).
     const estimatePricingSettings = await getPricingSettings();
     const estimatePricing = calculatePricing({
       baseAmount: booking.estimateTotal,
-      pricing: estimatePricingSettings,
+      pricing: {
+        ...estimatePricingSettings,
+        taxPercent: await getBookingTaxPercent(booking),
+      },
     });
-
     return res.json({
       success: true,
       estimate: {
@@ -2836,10 +2862,15 @@ exports.createEstimateOrder = async (req, res) => {
       return res.status(500).json({ success: false, message: "Razorpay not configured" });
     }
 
+    // GST follows the booking's service (its own rate, else the global one) —
+    // the same rate getEstimate quoted the customer.
     const pricingSettings = await getPricingSettings();
     const pricing = calculatePricing({
       baseAmount: booking.estimateTotal,
-      pricing: pricingSettings,
+      pricing: {
+        ...pricingSettings,
+        taxPercent: await getBookingTaxPercent(booking),
+      },
     });
     if (!(Number(pricing.totalAmount) > 0)) {
       return res.status(400).json({ success: false, message: "Estimate amount is not payable" });

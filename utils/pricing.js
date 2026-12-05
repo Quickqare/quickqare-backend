@@ -33,6 +33,122 @@ async function getPricingSettings() {
 }
 exports.getPricingSettings = getPricingSettings;
 
+/*
+=====================================================
+GET EFFECTIVE PRICING SETTINGS FOR A SPECIFIC SERVICE
+If the service has per-service overrides (non-null),
+they take precedence over the global defaults.
+=====================================================
+*/
+async function getServicePricingSettings(service) {
+  const global = await getPricingSettings();
+  return {
+    platformFeePercent: service?.platformFeePercent != null ? Number(service.platformFeePercent) : global.platformFeePercent,
+    platformFeeFlatInr: service?.platformFeeFlatInr != null ? Number(service.platformFeeFlatInr) : global.platformFeeFlatInr,
+    taxPercent:         service?.taxPercent         != null ? Number(service.taxPercent)         : global.taxPercent,
+  };
+}
+exports.getServicePricingSettings = getServicePricingSettings;
+
+/*
+=====================================================
+PER-SERVICE GST
+Every service can carry its own GST rate (Service.taxPercent); blank (null)
+means "use the global default from Settings". A cart that mixes rates is taxed
+line by line: the coupon discount and the platform fee are spread over the
+lines in proportion to their amounts, and each line is taxed at its own rate.
+Summed up, that is ONE rate applied to (taxable + platform fee) — the
+amount-weighted average of the line rates, which blendTaxPercent returns.
+
+The customer apps mirror blendTaxPercent exactly (QuickQare utils/taxPricing.ts,
+web utils/taxPricing.ts) so the bill shown at checkout equals what is charged.
+Change one, change all three.
+=====================================================
+*/
+
+// A service's own rate when it has a usable one, else `fallback`.
+function resolveTaxPercent(service, fallback) {
+  const raw = service?.taxPercent;
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  const rate = Number(raw);
+  if (!Number.isFinite(rate)) return fallback;
+  return Math.min(Math.max(rate, 0), 100);
+}
+exports.resolveTaxPercent = resolveTaxPercent;
+
+/*
+lines = [{ amount, taxPercent }]  (amount = the line's price before discount;
+taxPercent null/undefined = the fallback rate)
+Returns a single GST % to apply to (taxable + platform fee).
+*/
+function blendTaxPercent(lines, fallback = DEFAULT_TAX_PERCENT) {
+  const rows = (Array.isArray(lines) ? lines : []).map((line) => {
+    const rate = Number(line?.taxPercent);
+    return {
+      amount: Math.max(Number(line?.amount) || 0, 0),
+      rate:
+        line?.taxPercent === null || line?.taxPercent === undefined || !Number.isFinite(rate)
+          ? fallback
+          : rate,
+    };
+  });
+  if (!rows.length) return fallback;
+
+  // One rate across the cart (the common case): use it as-is, no arithmetic —
+  // exactly what a single global rate always produced.
+  const first = rows[0].rate;
+  if (rows.every((row) => row.rate === first)) return first;
+
+  const total = rows.reduce((sum, row) => sum + row.amount, 0);
+  if (total <= 0) return fallback;
+  const weighted = rows.reduce((sum, row) => sum + row.rate * row.amount, 0);
+  // 4 decimals: far finer than a rupee on any real bill, and it keeps the
+  // server and the apps from disagreeing over float noise in the sum.
+  return Math.round((weighted / total) * 10000) / 10000;
+}
+exports.blendTaxPercent = blendTaxPercent;
+
+/*
+Effective GST % for a set of services, resolved against the global default.
+Returns { defaultTaxPercent, rates: Map<serviceId, percent> } — an id that is
+not in `rates` (unknown service) should be taxed at defaultTaxPercent.
+*/
+async function getServiceTaxRates(serviceIds = []) {
+  const mongoose = require("mongoose");
+  const Service = require("../models/service.model");
+  const { taxPercent: defaultTaxPercent } = await getPricingSettings();
+
+  const ids = [
+    ...new Set(
+      (Array.isArray(serviceIds) ? serviceIds : [])
+        .map((id) => String(id?._id || id || ""))
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    ),
+  ];
+  const rows = ids.length
+    ? await Service.find({ _id: { $in: ids } }).select("taxPercent").lean()
+    : [];
+
+  const rates = new Map(
+    rows.map((row) => [String(row._id), resolveTaxPercent(row, defaultTaxPercent)])
+  );
+  return { defaultTaxPercent, rates };
+}
+exports.getServiceTaxRates = getServiceTaxRates;
+
+/*
+GST rate for the extra work a partner quotes on site (the estimate). The quote
+belongs to the booking, so it follows the booking's PRIMARY service — the job
+being done — falling back to the first booked service, then the global rate.
+*/
+async function getBookingTaxPercent(booking) {
+  const lines = Array.isArray(booking?.services) ? booking.services : [];
+  const serviceId = booking?.primaryService || lines[0]?.serviceId || booking?.serviceId;
+  const { defaultTaxPercent, rates } = await getServiceTaxRates(serviceId ? [serviceId] : []);
+  return rates.get(String(serviceId?._id || serviceId || "")) ?? defaultTaxPercent;
+}
+exports.getBookingTaxPercent = getBookingTaxPercent;
+
 function normalizeText(value = "") {
   return String(value).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
@@ -227,6 +343,9 @@ exports.calculatePricing = ({
   services = [],
   discount = 0,
   pricing = {},
+  // Optional per-line GST: [{ amount, taxPercent }] (see blendTaxPercent). Left
+  // out, the whole bill is taxed at pricing.taxPercent as before.
+  taxLines = null,
 }) => {
   /*
   =====================================
@@ -275,7 +394,10 @@ exports.calculatePricing = ({
   label is "Fees and Taxes".
   =====================================
   */
-  const taxPercent = Number(pricing?.taxPercent ?? DEFAULT_TAX_PERCENT);
+  const fallbackTaxPercent = Number(pricing?.taxPercent ?? DEFAULT_TAX_PERCENT);
+  const taxPercent = Array.isArray(taxLines) && taxLines.length
+    ? blendTaxPercent(taxLines, fallbackTaxPercent)
+    : fallbackTaxPercent;
   const gstAmount = round(
     ((taxableAmount + platformFeeAmount) * taxPercent) / 100
   );

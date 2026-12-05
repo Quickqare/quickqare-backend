@@ -374,6 +374,13 @@ router.post("/", audit("admin.services.create"), async (req, res) => {
       webImageUrl: String(req.body.webImageUrl || ""),
       price,
       commissionPercent,
+      // Per-service fee overrides (optional — null = use global default)
+      ...(req.body.platformFeePercent != null && req.body.platformFeePercent !== ""
+        ? { platformFeePercent: Math.max(0, Math.min(100, Number(req.body.platformFeePercent) || 0)) } : {}),
+      ...(req.body.platformFeeFlatInr != null && req.body.platformFeeFlatInr !== ""
+        ? { platformFeeFlatInr: Math.max(0, Number(req.body.platformFeeFlatInr) || 0) } : {}),
+      ...(req.body.taxPercent != null && req.body.taxPercent !== ""
+        ? { taxPercent: Math.max(0, Math.min(100, Number(req.body.taxPercent) || 0)) } : {}),
       ...(Number.isFinite(duration) && duration > 0 ? { duration } : {}),
       ...([1, 2].includes(Number(req.body.skillTier)) ? { skillTier: Number(req.body.skillTier) } : {}),
       ...(SERVICE_PACKING_ROLES.includes(req.body.packingRole) ? { packingRole: req.body.packingRole } : {}),
@@ -493,6 +500,19 @@ router.patch("/:id", audit("admin.services.update"), async (req, res) => {
     }
     if (req.body.basePriceInr !== undefined) patch.price = Number(req.body.basePriceInr);
     if (req.body.commissionPercent !== undefined) patch.commissionPercent = Number(req.body.commissionPercent);
+    // Per-service fee overrides. null / empty-string clears the override → global default applies.
+    if (req.body.platformFeePercent !== undefined) {
+      const v = req.body.platformFeePercent;
+      patch.platformFeePercent = (v === null || v === "" || v === "null") ? null : Math.max(0, Math.min(100, Number(v) || 0));
+    }
+    if (req.body.platformFeeFlatInr !== undefined) {
+      const v = req.body.platformFeeFlatInr;
+      patch.platformFeeFlatInr = (v === null || v === "" || v === "null") ? null : Math.max(0, Number(v) || 0);
+    }
+    if (req.body.taxPercent !== undefined) {
+      const v = req.body.taxPercent;
+      patch.taxPercent = (v === null || v === "" || v === "null") ? null : Math.max(0, Math.min(100, Number(v) || 0));
+    }
     if (req.body.isHighlighted !== undefined) patch.isHighlighted = Boolean(req.body.isHighlighted);
     if (req.body.highlightOrder !== undefined) patch.highlightOrder = Number(req.body.highlightOrder) || 0;
     if (req.body.duration !== undefined && Number(req.body.duration) > 0) patch.duration = Number(req.body.duration);

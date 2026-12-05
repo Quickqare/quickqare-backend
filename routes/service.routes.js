@@ -25,6 +25,11 @@ const { PERMISSIONS } = require("../admin/constants/permissions");
 */
 router.get("/", serviceController.getServices);
 
+/* GST % per service (own rate, else the global default)
+   GET /api/services/tax-rates?ids=a,b,c
+*/
+router.get("/tax-rates", serviceController.getTaxRates);
+
 /* GET ALL CATEGORIES
    GET /api/services/categories
 */

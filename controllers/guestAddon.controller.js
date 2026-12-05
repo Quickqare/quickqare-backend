@@ -21,7 +21,7 @@ const crypto = require("crypto");
 const Razorpay = require("razorpay");
 const Booking = require("../models/Booking");
 const Service = require("../models/service.model");
-const { calculatePricing, getPricingSettings } = require("../utils/pricing");
+const { calculatePricing, getPricingSettings, getServicePricingSettings } = require("../utils/pricing");
 const { notifyCustomerOfBookingStatus } = require("../services/pushNotification.service");
 
 // A single visit can't realistically have hundreds of guests — cap it so a
@@ -98,7 +98,7 @@ exports.createGuestAddon = async (req, res) => {
       });
     }
 
-    const settings = await getPricingSettings();
+    const settings = await getServicePricingSettings(guestService);
     const pricing = calculatePricing({
       services: [{ price: unitPrice, quantity: qty }],
       pricing: settings,
@@ -117,6 +117,7 @@ exports.createGuestAddon = async (req, res) => {
           name: guestService.name,
           price: unitPrice,
           lineTotal: unitPrice * qty,
+          taxPercent: pricing.breakdown.taxPercent,
           quantity: qty,
           category: "mehendi",
         },

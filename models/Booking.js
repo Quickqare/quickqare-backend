@@ -112,6 +112,11 @@ const bookingSchema = new mongoose.Schema(
         lineTotal: Number,
         pricingRuleKey: String,
 
+        // GST % applied to this line at booking time (the service's own rate, or
+        // the global default then in force). Snapshot — later rate changes never
+        // rewrite it. Absent on bookings made before per-service GST.
+        taxPercent: Number,
+
         quantity: {
           type: Number,
           default: 1,
