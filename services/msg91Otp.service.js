@@ -22,7 +22,19 @@ const getRequiredConfig = () => {
   return { authKey, templateId };
 };
 
+// App-store review account. Google Play / App Store reviewers cannot receive an
+// SMS, so ONE designated phone accepts a fixed code and no SMS is sent. Both env
+// vars must be set or the feature is off; clear them after approval.
+const isReviewPhone = (phone) => {
+  const reviewPhone = String(process.env.REVIEW_PHONE || '').replace(/\D/g, '').slice(-10);
+  const reviewOtp = String(process.env.REVIEW_OTP || '').trim();
+  if (!reviewPhone || !reviewOtp) return false;
+  const given = String(phone || '').replace(/\D/g, '').slice(-10);
+  return given === reviewPhone;
+};
+
 async function sendOtp(phone) {
+  if (isReviewPhone(phone)) return { success: true, data: { review: true } };
   const { authKey, templateId } = getRequiredConfig();
   const mobile = toInternationalPhone(phone);
 
@@ -82,6 +94,14 @@ async function sendOtp(phone) {
 }
 
 async function verifyOtp(phone, otp) {
+  if (isReviewPhone(phone)) {
+    if (String(otp || '').trim() === String(process.env.REVIEW_OTP).trim()) {
+      return { success: true, data: { review: true } };
+    }
+    const error = new Error('Invalid OTP');
+    error.statusCode = 400;
+    throw error;
+  }
   const { authKey } = getRequiredConfig();
   const mobile = toInternationalPhone(phone);
   const code = String(otp || "").trim();
