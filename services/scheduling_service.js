@@ -276,6 +276,45 @@ function addMinutes(date, minutes) {
   return new Date(date.getTime() + minutes * 60 * 1000);
 }
 
+/*
+=====================================================
+SLOT GRID
+The one grid every start time and every capacity counter lives on: every
+SLOT_GAP_MINUTES from WORKDAY_START_HOUR (09:00, 10:00, …). The slot listing
+only ever offers grid starts; checkout must accept only those too, and
+capacity windows are cut on the same grid — so two jobs that overlap always
+draw on the same counters. (Checkout used to accept any minute and cut its
+hour windows from the exact start: a 10:30 job reserved "10:30"/"11:30"
+counters that a 10:00 or 11:00 job never looked at, so overlapping work
+could be sold beyond the partner pool.)
+=====================================================
+*/
+function slotGridFloor(dateInput) {
+  const date = new Date(dateInput);
+  const anchor = new Date(date.getFullYear(), date.getMonth(), date.getDate(), WORKDAY_START_HOUR, 0, 0, 0);
+  const step = SLOT_GAP_MINUTES * 60 * 1000;
+  return new Date(anchor.getTime() + Math.floor((date.getTime() - anchor.getTime()) / step) * step);
+}
+
+function isOnSlotGrid(dateInput) {
+  const date = new Date(dateInput);
+  return slotGridFloor(date).getTime() === date.getTime();
+}
+
+// A start the slot listing could have offered: on the grid and inside the
+// workday's start hours.
+function isBookableSlotStart(dateInput) {
+  const date = new Date(dateInput);
+  if (!isOnSlotGrid(date)) return false;
+  const y = date.getFullYear();
+  const mo = date.getMonth();
+  const d = date.getDate();
+  return (
+    date >= new Date(y, mo, d, WORKDAY_START_HOUR, 0, 0, 0) &&
+    date < new Date(y, mo, d, WORKDAY_END_HOUR, 0, 0, 0)
+  );
+}
+
 function getDayBounds(dateInput) {
   const date = new Date(dateInput);
   const start = new Date(
@@ -2201,6 +2240,9 @@ module.exports = {
   SLOT_GAP_MINUTES,
   WORKDAY_END_HOUR,
   WORKDAY_START_HOUR,
+  slotGridFloor,
+  isOnSlotGrid,
+  isBookableSlotStart,
   // Learned-parameter constants (used by the nightly learning crons)
   AC_SCORE_WEIGHTS,
   GENERAL_SCORE_WEIGHTS,

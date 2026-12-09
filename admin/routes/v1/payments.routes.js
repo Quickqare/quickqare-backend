@@ -17,7 +17,7 @@ const { getPagination, asSingleString } = require("../../utils/common");
 const { success, fail } = require("../../utils/response");
 const PartnerPayoutAccount = require("../../../models/PartnerPayoutAccount");
 const { decryptBankDetails, decryptField } = require("../../../utils/fieldCrypto");
-const { debitWallet } = require("../../../controllers/partnerWallet.controller");
+const { completeWithdrawalBookkeeping } = require("../../../services/withdrawal.service");
 const { notifyPartner } = require("../../../services/pushNotification.service");
 
 const inr = (amount) => `₹${Number(amount || 0).toLocaleString("en-IN")}`;
@@ -187,7 +187,19 @@ router.post(
         const { issueAutoRefund } = require("../../../services/autoRefund.service");
         const auto = await issueAutoRefund(bookingId, { adminId: req.adminUser.id });
         if (auto.status === "processed") {
-          return success(res, { bookingId, refundStatus: "PROCESSED", referenceId: auto.refundId, auto: true }, { requestId: req.requestId });
+          // partial: more was added to this refund while it was being sent —
+          // the sent part is recorded, the rest is still owed (PENDING).
+          return success(
+            res,
+            {
+              bookingId,
+              refundStatus: auto.partial ? "PENDING" : "PROCESSED",
+              referenceId: auto.refundId,
+              sentInr: auto.amountInr,
+              auto: true,
+            },
+            { requestId: req.requestId }
+          );
         }
         return fail(
           res,
@@ -314,8 +326,9 @@ router.get(
 
    The PENDING → APPROVED flip is a status-guarded claim done FIRST, so two
    admins (or a double click) can't both approve, and approve can't race a
-   reject. Wallet bookkeeping runs only for the request that won the claim;
-   if it fails, the claim is rolled back to PENDING.
+   reject. Wallet bookkeeping runs for the request that won the claim and is
+   exactly-once; if it fails the approval stands (bookkeepingDone:false) and
+   a retry of this action or the withdrawal cron finishes it.
 ===================================================== */
 router.patch(
   "/withdrawals/:id/approve",
@@ -371,6 +384,8 @@ router.patch(
         {
           $set: {
             status: "APPROVED",
+            isOpen: false,
+            bookkeepingDone: false,
             referenceId,
             processedBy: req.adminUser.id,
             processedAt: new Date(),
@@ -379,48 +394,53 @@ router.patch(
         { new: true }
       );
       if (!withdrawal) {
-        const exists = await Withdrawal.exists({ _id: id });
-        return exists
-          ? fail(res, 400, "ALREADY_PROCESSED", "Withdrawal already processed", null, { requestId: req.requestId })
-          : fail(res, 404, "NOT_FOUND", "Withdrawal not found", null, { requestId: req.requestId });
+        const existing = await Withdrawal.findById(id);
+        if (!existing) {
+          return fail(res, 404, "NOT_FOUND", "Withdrawal not found", null, { requestId: req.requestId });
+        }
+        // Approved before (a double click, or a retry after a bookkeeping
+        // failure): make sure its bookkeeping is finished — exactly-once, so
+        // nothing is counted twice — and say it was already processed.
+        if (existing.status === "APPROVED" && existing.bookkeepingDone === false) {
+          await completeWithdrawalBookkeeping(existing).catch((e) =>
+            console.error("[withdrawal] bookkeeping retry failed:", e.message)
+          );
+        }
+        return fail(res, 400, "ALREADY_PROCESSED", "Withdrawal already processed", null, { requestId: req.requestId });
       }
 
+      // Wallet + ledger side (services/withdrawal.service): exactly-once per
+      // withdrawal. The transfer has been made (the UTR is entered), so the
+      // approval stands even if this fails — it is NOT reopened (that used to
+      // leave totalWithdrawn bumped, and a retry bumped it again). It stays
+      // bookkeepingDone:false and a retry / the withdrawal cron completes it.
+      let booked;
       try {
-        if (withdrawal.balanceHeld) {
-          // Funds were already reserved out of withdrawableBalance when the
-          // partner submitted the request. Approving must NOT debit again —
-          // just move the held amount into totalWithdrawn and write the ledger row.
-          await PartnerWallet.updateOne(
-            { partnerId: withdrawal.partnerId },
-            {
-              $inc: { totalWithdrawn: withdrawal.amount },
-              $set: { lastUpdated: new Date() },
-            }
-          );
-          await WalletTransaction.create({
-            partnerId: withdrawal.partnerId,
-            amount: withdrawal.amount,
-            type: "debit",
-            reason: "withdrawal",
-            status: "success",
-            referenceId,
-            description: `Withdrawal paid. Ref: ${referenceId}`,
-          });
-        } else {
-          // Legacy request (no hold at creation) — debit now. Throws if insufficient balance.
-          await debitWallet({
-            partnerId: withdrawal.partnerId,
-            amount: withdrawal.amount,
-            reason: "withdrawal",
-            description: `Withdrawal paid. Ref: ${referenceId}`,
-          });
-        }
+        booked = await completeWithdrawalBookkeeping(withdrawal);
       } catch (bookkeepingError) {
+        console.error("[withdrawal] approve bookkeeping failed — will be retried:", bookkeepingError.message);
+        booked = { status: "retry" };
+      }
+
+      if (booked.status === "insufficient") {
+        // Legacy request (never held) the balance can't cover: nothing was
+        // applied, so the approval is undone.
         await Withdrawal.updateOne(
           { _id: id, status: "APPROVED" },
-          { $set: { status: "PENDING", referenceId: null, processedBy: null, processedAt: null } }
-        );
-        throw bookkeepingError;
+          {
+            $set: {
+              status: "PENDING",
+              isOpen: true,
+              bookkeepingDone: null,
+              referenceId: null,
+              processedBy: null,
+              processedAt: null,
+            },
+          }
+        ).catch(() => {});
+        return fail(res, 400, "INSUFFICIENT_BALANCE", "Insufficient wallet balance for this (older) request", null, {
+          requestId: req.requestId,
+        });
       }
 
       notifyPartner(withdrawal.partnerId, {
@@ -466,6 +486,8 @@ router.patch(
         {
           $set: {
             status: "REJECTED",
+            isOpen: false,
+            bookkeepingDone: false,
             reason,
             processedBy: req.adminUser.id,
             processedAt: new Date(),
@@ -474,37 +496,27 @@ router.patch(
         { new: true }
       );
       if (!withdrawal) {
-        const exists = await Withdrawal.exists({ _id: id });
-        return exists
-          ? fail(res, 400, "ALREADY_PROCESSED", "Withdrawal already processed", null, { requestId: req.requestId })
-          : fail(res, 404, "NOT_FOUND", "Withdrawal not found", null, { requestId: req.requestId });
+        const existing = await Withdrawal.findById(id);
+        if (!existing) {
+          return fail(res, 404, "NOT_FOUND", "Withdrawal not found", null, { requestId: req.requestId });
+        }
+        if (existing.status === "REJECTED" && existing.bookkeepingDone === false) {
+          await completeWithdrawalBookkeeping(existing).catch((e) =>
+            console.error("[withdrawal] bookkeeping retry failed:", e.message)
+          );
+        }
+        return fail(res, 400, "ALREADY_PROCESSED", "Withdrawal already processed", null, { requestId: req.requestId });
       }
 
-      if (withdrawal.balanceHeld) {
-        // The amount was reserved out of withdrawableBalance at request time.
-        // Rejecting returns it to the partner's withdrawable bucket.
-        try {
-          await PartnerWallet.findOneAndUpdate(
-            { partnerId: withdrawal.partnerId },
-            [
-              {
-                $set: {
-                  withdrawableBalance: {
-                    $round: [{ $add: [{ $ifNull: ["$withdrawableBalance", 0] }, withdrawal.amount] }, 2],
-                  },
-                  lastUpdated: new Date(),
-                },
-              },
-              { $set: { balance: "$withdrawableBalance" } },
-            ]
-          );
-        } catch (refundError) {
-          await Withdrawal.updateOne(
-            { _id: id, status: "REJECTED" },
-            { $set: { status: "PENDING", reason: "", processedBy: null, processedAt: null } }
-          );
-          throw refundError;
-        }
+      // The held amount goes back to the partner's withdrawable balance —
+      // exactly once. A failure leaves the rejection standing with
+      // bookkeepingDone:false for a retry / the withdrawal cron; it is not
+      // reopened (an approval of a request whose money was already returned
+      // would pay it out twice).
+      try {
+        await completeWithdrawalBookkeeping(withdrawal);
+      } catch (refundError) {
+        console.error("[withdrawal] reject bookkeeping failed — will be retried:", refundError.message);
       }
 
       notifyPartner(withdrawal.partnerId, {

@@ -20,7 +20,9 @@ jest.mock("../services/assignmentEngine", () => ({
   reassignBooking: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../services/slotCapacity.service", () => ({
-  markSlotLockPaid: jest.fn().mockResolvedValue(undefined),
+  // The reservation is live — these tests are about queueing, not slot expiry.
+  claimSlotLockForPayment: jest.fn().mockResolvedValue({ held: true }),
+  releaseSlotCapacityByBookingId: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../services/coupon.service", () => ({
   recordCouponRedemption: jest.fn().mockResolvedValue(undefined),

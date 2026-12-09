@@ -117,6 +117,13 @@ router.patch("/:id/status", audit("admin.customers.status"), async (req, res) =>
       return fail(res, 404, "NOT_FOUND", "Customer not found", null, { requestId: req.requestId });
     }
 
+    // A blocked customer's open connection stops receiving live booking
+    // updates (partner location, contact details) now.
+    if (status === "BLOCKED") {
+      const { disconnectUserSockets } = require("../../../utils/tokenRevocation");
+      disconnectUserSockets(customerId);
+    }
+
     return success(res, updated, { requestId: req.requestId });
   } catch (error) {
     return fail(res, 500, "CUSTOMER_STATUS_FAILED", "Unable to update customer status", error.message, {

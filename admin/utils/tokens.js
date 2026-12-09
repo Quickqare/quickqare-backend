@@ -37,7 +37,10 @@ const signRefreshToken = ({ adminUserId, role, sessionId }) => {
   return jwt.sign(
     { type: "refresh", sub: adminUserId, role, sid: sessionId },
     getRefreshSecret(),
-    { expiresIn: REFRESH_TTL_SECONDS }
+    // A random jti makes every refresh token unique — without it two tokens
+    // issued in the same second for one session were the same string, so a
+    // rotation could hand back the token it was meant to replace.
+    { expiresIn: REFRESH_TTL_SECONDS, jwtid: require("crypto").randomUUID() }
   );
 };
 

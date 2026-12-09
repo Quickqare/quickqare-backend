@@ -60,6 +60,17 @@ const walletTransactionSchema = new mongoose.Schema(
     },
 
     /* =====================
+       LINKED WITHDRAWAL
+       Set on the "withdrawal" debit written when finance approves a payout —
+       unique, so a retried approval can't write the row twice.
+    ===================== */
+    withdrawalId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Withdrawal",
+      default: undefined,
+    },
+
+    /* =====================
        TRANSACTION STATUS
        (important for payouts)
     ===================== */
@@ -119,6 +130,15 @@ walletTransactionSchema.index(
       reason: "job_payment",
       bookingId: { $type: "objectId" },
     },
+  }
+);
+
+walletTransactionSchema.index(
+  { withdrawalId: 1 },
+  {
+    unique: true,
+    name: "uniq_withdrawal_debit",
+    partialFilterExpression: { withdrawalId: { $type: "objectId" } },
   }
 );
 

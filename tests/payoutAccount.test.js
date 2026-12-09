@@ -340,3 +340,124 @@ test("approve and reject racing: exactly one wins and the wallet matches it", as
     expect(wallet).toMatchObject({ withdrawableBalance: 1000, totalWithdrawn: 0 });
   }
 });
+
+/* ---------------- withdrawals survive interruptions (audit 2026-12) ---------------- */
+
+const {
+  recoverStuckWithdrawals,
+  holdWithdrawal,
+  sweepWithdrawals,
+} = require("../services/withdrawal.service");
+
+async function readyToWithdraw() {
+  await fundWallet(1000);
+  await save(BANK);
+  await verifyCurrent();
+}
+const walletNow = () => PartnerWallet.findOne({ partnerId }).lean();
+const ageRequest = (id) =>
+  Withdrawal.collection.updateOne({ _id: id }, { $set: { createdAt: new Date(Date.now() - 5 * 60 * 1000) } });
+
+test("two simultaneous withdrawal requests: one is accepted, one refused — the money is held once", async () => {
+  await readyToWithdraw();
+
+  const [a, b] = await Promise.all([withdraw(300), withdraw(300)]);
+
+  expect([a.statusCode, b.statusCode].sort()).toEqual([201, 400]);
+  expect(await Withdrawal.countDocuments({ partnerId, status: "PENDING" })).toBe(1);
+  expect((await walletNow()).withdrawableBalance).toBe(700);
+});
+
+test("a request whose process stopped BEFORE the money was held is removed — nothing is stranded", async () => {
+  await readyToWithdraw();
+  // The record was written, then the process died before the hold.
+  const stuck = await Withdrawal.create({ partnerId, amount: 400, status: "HOLDING", isOpen: true });
+  await ageRequest(stuck._id);
+
+  // The partner opens the app and tries again — not blocked, not charged twice.
+  const res = await withdraw(400);
+
+  expect(res.statusCode).toBe(201);
+  expect(await Withdrawal.exists({ _id: stuck._id })).toBeNull();
+  expect((await walletNow()).withdrawableBalance).toBe(600);
+});
+
+test("a request whose process stopped AFTER the money was held becomes a normal pending request", async () => {
+  await readyToWithdraw();
+  const stuck = await Withdrawal.create({ partnerId, amount: 400, status: "HOLDING", isOpen: true });
+  // The hold landed (exactly as holdWithdrawal applies it)…
+  const { applyWalletChangeOnce, plus } = require("../services/walletLedgerKeys");
+  await applyWalletChangeOnce(partnerId, `wd-hold:${stuck._id}`, {
+    guard: { withdrawableBalance: { $gte: 400 } },
+    set: { withdrawableBalance: plus("withdrawableBalance", -400) },
+  });
+  // …then the process died before the promotion.
+  await ageRequest(stuck._id);
+
+  await recoverStuckWithdrawals();
+
+  const after = await Withdrawal.findById(stuck._id).lean();
+  expect(after).toMatchObject({ status: "PENDING", balanceHeld: true, isOpen: true });
+  expect((await walletNow()).withdrawableBalance).toBe(600); // held once, not returned, not twice
+});
+
+test("a hold arriving after recovery voided the request can never take the money", async () => {
+  await readyToWithdraw();
+  const stuck = await Withdrawal.create({ partnerId, amount: 400, status: "HOLDING", isOpen: true });
+  await ageRequest(stuck._id);
+  await recoverStuckWithdrawals(); // voids + removes it
+
+  const late = await holdWithdrawal(stuck.toObject());
+
+  expect(late.status).toBe("conflict");
+  expect((await walletNow()).withdrawableBalance).toBe(1000);
+});
+
+test("approval whose ledger write fails stays APPROVED, is NOT reopened, and is completed once", async () => {
+  await readyToWithdraw();
+  expect((await withdraw(500)).statusCode).toBe(201);
+  const w = await Withdrawal.findOne({ partnerId, status: "PENDING" }).lean();
+
+  const spy = jest.spyOn(WalletTransaction, "updateOne").mockImplementationOnce(() => Promise.reject(new Error("db blip")));
+  const res = await admin("PATCH", `/withdrawals/${w._id}/approve`, { referenceId: "UTR999" });
+  spy.mockRestore();
+
+  expect(res.status).toBe(200); // the transfer happened — the approval stands
+  let stored = await Withdrawal.findById(w._id).lean();
+  expect(stored).toMatchObject({ status: "APPROVED", bookkeepingDone: false, isOpen: false });
+  expect((await walletNow()).totalWithdrawn).toBe(500);
+
+  // A second click, then the cron: nothing is counted again.
+  expect((await admin("PATCH", `/withdrawals/${w._id}/approve`, { referenceId: "UTR999" })).status).toBe(400);
+  await sweepWithdrawals();
+  await sweepWithdrawals();
+
+  stored = await Withdrawal.findById(w._id).lean();
+  expect(stored.bookkeepingDone).toBe(true);
+  const wallet = await walletNow();
+  expect(wallet.totalWithdrawn).toBe(500);
+  expect(wallet.withdrawableBalance).toBe(500);
+  expect(await WalletTransaction.countDocuments({ partnerId, reason: "withdrawal" })).toBe(1);
+  // …and it can't be rejected afterwards (which would return money already paid out).
+  expect((await admin("PATCH", `/withdrawals/${w._id}/reject`, { reason: "late" })).status).toBe(400);
+  expect((await walletNow()).withdrawableBalance).toBe(500);
+});
+
+test("rejection whose refund write fails stays REJECTED and the cron returns the money once", async () => {
+  await readyToWithdraw();
+  expect((await withdraw(500)).statusCode).toBe(201);
+  const w = await Withdrawal.findOne({ partnerId, status: "PENDING" }).lean();
+
+  const spy = jest.spyOn(PartnerWallet, "updateOne").mockImplementationOnce(() => Promise.reject(new Error("db blip")));
+  await admin("PATCH", `/withdrawals/${w._id}/reject`, { reason: "Wrong account" });
+  spy.mockRestore();
+
+  expect((await Withdrawal.findById(w._id).lean())).toMatchObject({ status: "REJECTED", bookkeepingDone: false });
+  expect((await walletNow()).withdrawableBalance).toBe(500);
+
+  await sweepWithdrawals();
+  await sweepWithdrawals();
+
+  expect((await walletNow()).withdrawableBalance).toBe(1000);
+  expect((await Withdrawal.findById(w._id).lean()).bookkeepingDone).toBe(true);
+});

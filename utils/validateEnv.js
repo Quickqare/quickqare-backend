@@ -33,6 +33,25 @@ const validateEnv = () => {
     );
   }
 
+  // Production-only privacy settings. Not fatal: each feature fails closed on
+  // its own, and refusing to boot would take every other API down with it.
+  if (process.env.NODE_ENV === "production") {
+    if (isBlank(process.env.FIELD_ENCRYPTION_KEY)) {
+      logger.error(
+        "[env] FIELD_ENCRYPTION_KEY is not set — partners can't save payout accounts or " +
+          "withdraw (bank details are never stored in plaintext). Set it, then run " +
+          "scripts/encryptPayoutFields.js to encrypt any rows saved before."
+      );
+    }
+    if (isBlank(process.env.R2_PRIVATE_BUCKET_NAME)) {
+      logger.warn(
+        "[env] R2_PRIVATE_BUCKET_NAME is not set — partner selfies and job-spot selfies are " +
+          "stored on the media bucket (R2_BUCKET_NAME). If that bucket is publicly readable, " +
+          "so are they. See utils/sensitiveFileUrl.js."
+      );
+    }
+  }
+
   const missingRequired = REQUIRED.filter((key) => isBlank(process.env[key]));
   if (missingRequired.length) {
     logger.error(

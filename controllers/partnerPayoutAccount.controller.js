@@ -175,6 +175,15 @@ exports.savePayoutAccount = async (req, res) => {
       payoutAccount: toPartnerView(account),
     });
   } catch (error) {
+    if (error?.code === "FIELD_ENCRYPTION_UNAVAILABLE") {
+      // Production without FIELD_ENCRYPTION_KEY: never store bank details in
+      // plaintext (utils/fieldCrypto) — refuse until the key is configured.
+      console.error("[payout-account] refused: FIELD_ENCRYPTION_KEY is not set");
+      return res.status(503).json({
+        success: false,
+        message: "Payout details can't be saved right now. Please try again later.",
+      });
+    }
     console.error("Save payout account error:", error);
     return res.status(500).json({ success: false, message: "Server error" });
   }

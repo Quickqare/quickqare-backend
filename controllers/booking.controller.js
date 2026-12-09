@@ -8,7 +8,6 @@ const { creditWallet, debitWallet } = require("./partnerWallet.controller");
 const { getAvailableSlots } = require("../services/slotAvailability_service");
 const { assignBooking, reassignBooking } = require("../services/assignmentEngine");
 const { deriveH3Cell } = require("../utils/h3");
-const { fileToPublicUrl } = require("../utils/fileUrl");
 const { getSensitiveFileUrl } = require("../utils/sensitiveFileUrl");
 const { parseReceiverContact, bookingReceiverFields } = require("../utils/receiverContact");
 const { forwardGeocode } = require("../services/geocode.service");
@@ -26,7 +25,11 @@ const {
   syncPartnerOperationalState,
   isACCategory,
   calculateDurationForServices,
+  isBookableSlotStart,
 } = require("../services/scheduling_service");
+
+// Only start times the slot listing offers (see scheduling_service SLOT GRID).
+const OFF_GRID_SLOT_MESSAGE = "Please choose one of the available time slots";
 const {
   calculatePricing,
   getPricingSettings,
@@ -122,6 +125,59 @@ const { calculatePartnerSettlement } = require("../services/partnerSettlement.se
 const { alertOps } = require("../services/opsAlert.service");
 
 /* =======================
+   UNPAID-BOOKING LIMIT
+   The count used to run only BEFORE the reservation transaction, so
+   simultaneous checkouts for different slots each counted the same N and all
+   went through — tying up more capacity than the limit allows. Inside the
+   transaction every checkout of one customer first writes that customer's own
+   User document: concurrent transactions conflict on it, MongoDB retries the
+   loser (withTransaction), and the retry counts the winner's booking.
+======================= */
+const UNPAID_LIMIT_MESSAGE =
+  "You have bookings awaiting payment. Please complete or cancel them before creating a new one.";
+
+const activeUnpaidFilter = (userId) => ({
+  user: userId,
+  status: "PENDING_PAYMENT",
+  origin: { $ne: "partner_onspot" },
+  lockedUntil: { $gt: new Date() },
+});
+
+async function assertUnpaidLimitInTransaction(userId, session) {
+  const User = require("../models/User");
+  await User.updateOne({ _id: userId }, { $inc: { checkoutSeq: 1 } }, { session });
+  const unpaid = await Booking.countDocuments(activeUnpaidFilter(userId)).session(session);
+  if (unpaid >= MAX_ACTIVE_UNPAID_BOOKINGS) {
+    const err = new Error(UNPAID_LIMIT_MESSAGE);
+    err.statusCode = 429;
+    throw err;
+  }
+}
+
+/* =======================
+   PRIMARY SERVICE OF A CART
+   The line worth the most — the main service of the visit — with ties broken
+   by service id, so the result never depends on the order the client lists
+   the cart in. Only ever called on server-validated booking lines.
+======================= */
+function pickPrimaryServiceId(lines = []) {
+  let best = null;
+  for (const line of lines) {
+    if (!line?.serviceId) continue;
+    const value = Number(line.lineTotal || 0);
+    if (
+      !best ||
+      value > best.value ||
+      (value === best.value && String(line.serviceId) < String(best.serviceId))
+    ) {
+      best = { value, serviceId: line.serviceId };
+    }
+  }
+  return best ? best.serviceId : null;
+}
+exports.pickPrimaryServiceId = pickPrimaryServiceId;
+
+/* =======================
    USER CREATES BOOKING
 ======================= */
 exports.createBooking = async (req, res) => {
@@ -143,23 +199,17 @@ exports.createBooking = async (req, res) => {
     // retry loop) could reserve every window in a zone and simply never pay,
     // locking out real customers. Only live-locked, customer-initiated carts
     // count — expired locks and partner_onspot add-ons are excluded.
-    const activeUnpaidCount = await Booking.countDocuments({
-      user: req.user._id,
-      status: "PENDING_PAYMENT",
-      origin: { $ne: "partner_onspot" },
-      lockedUntil: { $gt: new Date() },
-    });
+    // This early check is only the cheap fast path; the binding one runs
+    // inside the reservation transaction (assertUnpaidLimitInTransaction).
+    const activeUnpaidCount = await Booking.countDocuments(activeUnpaidFilter(req.user._id));
     if (activeUnpaidCount >= MAX_ACTIVE_UNPAID_BOOKINGS) {
-      return res.status(429).json({
-        success: false,
-        message:
-          "You have bookings awaiting payment. Please complete or cancel them before creating a new one.",
-      });
+      return res.status(429).json({ success: false, message: UNPAID_LIMIT_MESSAGE });
     }
 
     const {
       services, // NEW (array)
-      primaryService, // NEW
+      // primaryService is deliberately NOT read: the server derives it from
+      // the cart (it sets the platform fee).
       serviceCategory, // (fallback for old flow)
       serviceId, // (fallback for old flow)
       scheduledDate,
@@ -199,6 +249,10 @@ exports.createBooking = async (req, res) => {
     }
     if (_slotCheck.getTime() < Date.now() - 5 * 60 * 1000) {
       return res.status(400).json({ success: false, message: "Cannot book a slot that is already in the past" });
+    }
+    // Same grid as the listing, so overlapping jobs share capacity counters.
+    if (!isBookableSlotStart(_slotCheck)) {
+      return res.status(400).json({ success: false, message: OFF_GRID_SLOT_MESSAGE });
     }
 
     // When H3 mode resolves coordinates from a pincode (no client GPS), we reuse
@@ -301,7 +355,8 @@ exports.createBooking = async (req, res) => {
 
     let bookingServices = [];
     let baseAmount = 0;
-    let finalPrimaryService = primaryService;
+    // Never the client's primaryService — see pickPrimaryServiceId below.
+    let finalPrimaryService = null;
     const categorySlugCache = new Map();
     const allServiceCancellationTiers = [];
     // Most lenient free-cancel (grace) config across booked services.
@@ -459,11 +514,6 @@ exports.createBooking = async (req, res) => {
         collectCancellationGrace(service);
       }
 
-      // if primary service not provided → take first service
-      if (!finalPrimaryService) {
-        finalPrimaryService = bookingServices[0].serviceId;
-      }
-
       const normalizedMehendiNames = bookingServices
         .filter((item) => String(item.category || "").toLowerCase().includes("mehendi"))
         .map((item) => String(item.name || "").toLowerCase().trim());
@@ -598,7 +648,6 @@ exports.createBooking = async (req, res) => {
       });
 
       baseAmount = legacyPrice;
-      finalPrimaryService = serviceId;
 
       // Same cancellation-tier snapshot rule as the multi-service flow.
       if (
@@ -616,6 +665,15 @@ exports.createBooking = async (req, res) => {
         message: "Services or serviceId is required",
       });
     }
+
+    // The primary service decides the platform fee (its override, else the
+    // global default) and the GST of any on-site estimate, so it is derived
+    // HERE from the validated cart, after every line total is final — never
+    // taken from the request. A client-sent primaryService used to be trusted
+    // as long as it looked like an id, so any catalog service's (lower) fee
+    // could be applied to a cart that didn't contain it, and the cart's order
+    // picked between the services that were in it.
+    finalPrimaryService = pickPrimaryServiceId(bookingServices);
 
     const zoneServiceKeys = getZoneServiceKeysFromValues([
       serviceCategory,
@@ -729,7 +787,9 @@ exports.createBooking = async (req, res) => {
         typeof serviceCategory === "string" && serviceCategory.trim()
           ? serviceCategory.trim()
           : bookingServices[0]?.category || "general",
-      serviceId: serviceId ?? finalPrimaryService ?? null,
+      // Validated ids only (a stray client serviceId alongside a cart used to be
+      // stored as-is, and it feeds the slot category key + estimate GST).
+      serviceId: finalPrimaryService ?? null,
       pincode,
       h3Cell: (() => {
         const coords = effectiveCoords || location?.coordinates;
@@ -799,6 +859,8 @@ exports.createBooking = async (req, res) => {
 
     try {
       await session.withTransaction(async () => {
+        await assertUnpaidLimitInTransaction(req.user._id, session);
+
         const [createdBooking] = await Booking.create([bookingPayload], { session });
         booking = createdBooking;
 
@@ -811,6 +873,9 @@ exports.createBooking = async (req, res) => {
       });
     } catch (reserveError) {
       const code = reserveError?.statusCode || 500;
+      if (code === 429) {
+        return res.status(429).json({ success: false, message: UNPAID_LIMIT_MESSAGE });
+      }
       if (code === 409) {
         return res.status(409).json({
           success: false,
@@ -1373,35 +1438,65 @@ function haversineMeters(lat1, lng1, lat2, lng2) {
    GPS sent with the upload is compared against the booking location;
    far-away selfies are flagged for admin review (never blocked).
 ======================= */
+// Who may upload a job selfie for a booking, and when. Returns null when
+// allowed, else { status, body } to answer with.
+async function startSelfieRefusal(bookingId, partnerId) {
+  if (!partnerId) return { status: 401, body: { message: "Partner auth required" } };
+  if (!mongoose.Types.ObjectId.isValid(String(bookingId || ""))) {
+    return { status: 404, body: { message: "Booking not found" } };
+  }
+  const booking = await Booking.findById(bookingId).select("partner additionalPartners status").lean();
+  if (!booking) return { status: 404, body: { message: "Booking not found" } };
+  const pid = String(partnerId);
+  const isAssigned =
+    booking.partner?.toString() === pid ||
+    (booking.additionalPartners || []).some((p) => p.toString() === pid);
+  if (!isAssigned) return { status: 403, body: { message: "Not assigned to this booking" } };
+  if (!["ON_THE_WAY", "ARRIVED"].includes(booking.status)) {
+    return { status: 400, body: { message: `Cannot upload selfie from status ${booking.status}` } };
+  }
+  return null;
+}
+
+/* =======================
+   Route guard that runs BEFORE the file is accepted (routes/booking.routes):
+   a partner who isn't assigned, or a booking in the wrong state, is refused
+   without anything being written to storage. The upload used to be stored
+   first and checked after, so every refused request left an orphaned photo.
+======================= */
+exports.authorizeStartSelfieUpload = async (req, res, next) => {
+  try {
+    const refusal = await startSelfieRefusal(req.params.bookingId, req.partner?._id);
+    if (refusal) return res.status(refusal.status).json(refusal.body);
+    return next();
+  } catch (err) {
+    console.error("authorizeStartSelfieUpload error:", err);
+    return res.status(500).json({ success: false, message: "Failed to upload selfie" });
+  }
+};
+
 exports.uploadStartSelfie = async (req, res) => {
+  const { discardUploadedFile, deleteStoredSensitiveFile } = require("../utils/uploadCleanup");
+  let keepFile = false;
   try {
     const { bookingId } = req.params;
     const partnerId = req.partner?._id;
-    if (!partnerId) return res.status(401).json({ message: "Partner auth required" });
 
     if (!req.file) {
       return res.status(400).json({ success: false, message: "Selfie image is required" });
     }
 
-    const booking = await Booking.findById(bookingId);
+    // Checked again: the booking may have moved on while the file uploaded.
+    const refusal = await startSelfieRefusal(bookingId, partnerId);
+    if (refusal) return res.status(refusal.status).json(refusal.body);
+
+    const booking = await Booking.findById(bookingId).select("location").lean();
     if (!booking) return res.status(404).json({ message: "Booking not found" });
 
-    const pid = String(partnerId);
-    const isAssigned =
-      booking.partner?.toString() === pid ||
-      (booking.additionalPartners || []).some((p) => p.toString() === pid);
-    if (!isAssigned) {
-      return res.status(403).json({ message: "Not assigned to this booking" });
-    }
-
-    if (!["ON_THE_WAY", "ARRIVED"].includes(booking.status)) {
-      return res.status(400).json({
-        message: `Cannot upload selfie from status ${booking.status}`,
-      });
-    }
-
-    // Public URL of the uploaded selfie (R2 / Cloudinary / local — see utils/fileUrl).
-    const selfieUrl = fileToPublicUrl(req, req.file);
+    // What to store: "r2private:<key>" on the private bucket (no public link
+    // exists), else the public URL — see utils/sensitiveFileUrl.
+    const { sensitiveFileRef } = require("../utils/sensitiveFileUrl");
+    const selfieUrl = sensitiveFileRef(req, req.file);
 
     // GPS tie-in: multer parses multipart text fields into req.body.
     const latitude = Number(req.body?.latitude);
@@ -1422,20 +1517,43 @@ exports.uploadStartSelfie = async (req, res) => {
       }
     }
 
-    booking.startSelfieUrl = selfieUrl;
-    booking.startSelfieAt = new Date();
-    booking.startSelfieLocation = {
-      latitude: hasGps ? latitude : null,
-      longitude: hasGps ? longitude : null,
-    };
-    booking.startSelfieDistanceMeters = distanceMeters;
-    booking.startSelfieFlagged = flagged;
-    await booking.save();
+    // Targeted write, still guarded on the booking's state; the pre-image
+    // tells us exactly which earlier photo (if any) this one replaced.
+    const before = await Booking.findOneAndUpdate(
+      { _id: booking._id, status: { $in: ["ON_THE_WAY", "ARRIVED"] } },
+      {
+        $set: {
+          startSelfieUrl: selfieUrl,
+          startSelfieAt: new Date(),
+          startSelfieLocation: {
+            latitude: hasGps ? latitude : null,
+            longitude: hasGps ? longitude : null,
+          },
+          startSelfieDistanceMeters: distanceMeters,
+          startSelfieFlagged: flagged,
+        },
+      },
+      { new: false }
+    )
+      .select("startSelfieUrl")
+      .lean();
+    if (!before) {
+      return res.status(400).json({ message: "This booking can no longer take a selfie" });
+    }
+    keepFile = true;
+
+    // A retake replaces the earlier photo — nothing refers to it any more.
+    if (before.startSelfieUrl && before.startSelfieUrl !== selfieUrl) {
+      deleteStoredSensitiveFile(before.startSelfieUrl);
+    }
 
     return res.json({ success: true, message: "Selfie uploaded" });
   } catch (err) {
     console.error("uploadStartSelfie error:", err);
     return res.status(500).json({ success: false, message: "Failed to upload selfie" });
+  } finally {
+    // Refused or failed after the file was stored → remove it.
+    if (!keepFile) await discardUploadedFile(req.file);
   }
 };
 
@@ -2876,21 +2994,37 @@ exports.createEstimateOrder = async (req, res) => {
       return res.status(400).json({ success: false, message: "Estimate amount is not payable" });
     }
 
-    const Razorpay = require("razorpay");
-    const razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-    });
-    const order = await razorpay.orders.create({
-      amount: Math.round(Number(pricing.totalAmount) * 100),
-      currency: "INR",
+    // Reuse the estimate's open order on a retry (same amount); every order is
+    // recorded so a capture on any of them maps back to this estimate.
+    const { getRazorpay, openOrder, toPaise } = require("../services/razorpayGateway.service");
+    const opened = await openOrder({
+      razorpay: getRazorpay(),
+      bookingId: booking._id,
+      purpose: "estimate",
+      currentOrderId: booking.estimatePayment?.razorpay_order_id,
+      amountPaise: toPaise(pricing.totalAmount),
       receipt: `estimate_${booking._id}`,
     });
+    if (opened.paidOrder) {
+      try {
+        const { reconcilePaidOrder } = require("../services/paymentCapture.service");
+        await reconcilePaidOrder(opened.paidOrder.id);
+      } catch (reconcileErr) {
+        console.error("[estimate] reconcile of paid order failed:", reconcileErr.message);
+      }
+      return res.status(409).json({
+        success: false,
+        alreadyPaid: true,
+        message: "We've already received a payment for this estimate. It's being confirmed.",
+      });
+    }
+    const order = opened.order;
 
-    // Targeted update — a full-doc save here could clobber concurrent partner
-    // lifecycle writes on the same in-progress booking.
-    await Booking.updateOne(
-      { _id: booking._id },
+    // Targeted, guarded update — a full-doc save here could clobber concurrent
+    // partner lifecycle writes, and an unguarded one could reset an estimate
+    // the webhook marked PAID in the meantime back to PENDING.
+    const saved = await Booking.updateOne(
+      { _id: booking._id, "estimatePayment.status": { $ne: "PAID" } },
       {
         $set: {
           estimatePayment: {
@@ -2907,6 +3041,9 @@ exports.createEstimateOrder = async (req, res) => {
         },
       }
     );
+    if (!saved.matchedCount) {
+      return res.status(400).json({ success: false, message: "Estimate already paid" });
+    }
 
     return res.json({
       success: true,
@@ -2949,59 +3086,32 @@ exports.verifyEstimatePayment = async (req, res) => {
       return res.json({ success: true, message: "Payment already verified", bookingId: booking._id });
     }
 
-    // Order binding — the submitted order must be the one we created for THIS
-    // booking's estimate, so a valid signature from a cheaper order can't mark
-    // this estimate paid.
-    const expectedOrderId = booking.estimatePayment?.razorpay_order_id;
-    if (!expectedOrderId || String(razorpay_order_id) !== String(expectedOrderId)) {
-      return res.status(400).json({ success: false, message: "Payment does not match this estimate" });
-    }
+    // Order binding (any of this estimate's orders) + signature, then Razorpay
+    // must confirm the money is CAPTURED before the estimate is marked paid and
+    // the on-site partner is told to go ahead with the extra work. Applied by
+    // the same code as the webhook (atomic PAID flip, estimate_paid emit).
+    const { confirmCheckoutPayment, checkoutReply } = require("../services/paymentCapture.service");
+    const result = await confirmCheckoutPayment({
+      booking,
+      purpose: "estimate",
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    });
 
-    if (!process.env.RAZORPAY_KEY_SECRET) {
-      return res.status(500).json({ success: false, message: "Payment gateway not configured" });
-    }
-
-    const crypto = require("crypto");
-    const expectedSignature = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest("hex");
-    const expectedBuf = Buffer.from(expectedSignature);
-    const providedBuf = Buffer.from(String(razorpay_signature));
-    const signatureValid =
-      expectedBuf.length === providedBuf.length &&
-      crypto.timingSafeEqual(expectedBuf, providedBuf);
-
-    if (!signatureValid) {
+    if (result.kind === "bad_signature") {
       await Booking.updateOne(
         { _id: booking._id, "estimatePayment.status": { $ne: "PAID" } },
         { $set: { "estimatePayment.status": "FAILED" } }
       );
-      return res.status(400).json({ success: false, message: "Invalid payment signature" });
     }
 
-    // ATOMIC: only the first caller (client verify OR webhook) flips to PAID.
-    const updated = await Booking.findOneAndUpdate(
-      { _id: booking._id, "estimatePayment.status": { $ne: "PAID" } },
-      {
-        $set: {
-          "estimatePayment.status": "PAID",
-          "estimatePayment.razorpay_payment_id": razorpay_payment_id,
-          "estimatePayment.razorpay_signature": razorpay_signature,
-          "estimatePayment.paidAt": new Date(),
-        },
-      },
-      { new: true }
-    );
-
-    // Tell the on-site partner the extra work is paid for.
-    if (updated && global.io && updated.partner) {
-      global.io.to(`partner_${updated.partner}`).emit("estimate_paid", {
-        bookingId: updated._id.toString(),
-      });
-    }
-
-    return res.json({ success: true, message: "Payment verified", bookingId: booking._id });
+    const reply = checkoutReply(result, {
+      bookingId: booking._id,
+      inactiveMessage: "This estimate can no longer be paid. Your payment will be refunded in full.",
+    });
+    if (result.kind === "bad_order") reply.body.message = "Payment does not match this estimate";
+    return res.status(reply.status).json(reply.body);
   } catch (err) {
     console.error("verifyEstimatePayment error:", err);
     return res.status(500).json({ success: false, message: "Payment verification failed" });
@@ -3077,6 +3187,9 @@ exports.rescheduleBooking = async (req, res) => {
     }
     if (newStart.getTime() < Date.now() - 5 * 60 * 1000) {
       return res.status(400).json({ success: false, message: "Please select a future time slot" });
+    }
+    if (!isBookableSlotStart(newStart)) {
+      return res.status(400).json({ success: false, message: OFF_GRID_SLOT_MESSAGE });
     }
 
     const newEnd = new Date(

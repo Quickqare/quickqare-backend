@@ -3,6 +3,7 @@ const WalletTransaction = require("../models/WalletTransaction");
 const Withdrawal = require("../models/Withdrawal");
 const PartnerPayoutAccount = require("../models/PartnerPayoutAccount");
 const { encryptField, encryptBankDetails } = require("../utils/fieldCrypto");
+const { placeWithdrawal, recoverStuckWithdrawals } = require("../services/withdrawal.service");
 
 const roundAmount = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
 
@@ -37,13 +38,26 @@ const normalizeWallet = (partnerId) =>
    RELEASE PENDING EARNINGS AFTER 48h HOLD
    Called internally before wallet reads/withdrawals.
 
-   Each matured credit is claimed on its own (a status-guarded pending →
-   success flip) before its amount moves, so overlapping wallet requests can
-   never release the same credit twice. The move itself is a single atomic
-   update — the old version summed the credits, did a read-modify-write on the
-   wallet and only then marked them released, so concurrent requests could
-   each add the same credits.
+   Two writes on two documents, made safe without a transaction:
+
+     1. Move the money. One atomic wallet update that also records the
+        credit's key in wallet.appliedLedgerKeys, and only applies while that
+        key is NOT there yet — so each credit moves exactly once, however many
+        overlapping requests (or retries after a crash) attempt it.
+     2. Mark the ledger row released (pending → success).
+
+   The ledger row used to be flipped to success FIRST: a restart between the
+   two writes left a "released" row whose money never moved, and every later
+   run skipped it — the partner's earnings were stuck for good. Now a crash
+   between 1 and 2 leaves the row pending; the next run repeats step 1 (a
+   no-op, the id is recorded) and completes step 2.
+
+   Rows are handled oldest first and the wallet remembers the last
+   LEDGER_MEMORY keys, so an interrupted row is always finished before its key
+   could age out of that list. Owed penalties and withdrawals use the same
+   record (settleOutstandingPenalties, services/withdrawal.service).
 ===================================================== */
+const { LEDGER_MEMORY } = require("../services/walletLedgerKeys");
 const releasePendingEarnings = async (partnerId) => {
   await releaseMaturedCredits(partnerId);
   // A penalty the partner couldn't pay at the time sits as an owed (pending)
@@ -63,6 +77,7 @@ const releaseMaturedCredits = async (partnerId) => {
     status: "pending",
     createdAt: { $lte: cutoff },
   })
+    .sort({ createdAt: 1, _id: 1 })
     .select("_id amount")
     .lean();
 
@@ -70,41 +85,41 @@ const releaseMaturedCredits = async (partnerId) => {
   if (!(await PartnerWallet.exists({ partnerId }))) return;
 
   for (const txn of matured) {
-    const claim = await WalletTransaction.updateOne(
-      { _id: txn._id, status: "pending" },
-      { $set: { status: "success" } }
-    );
-    if (claim.modifiedCount === 0) continue; // another request released it
-
     const amount = roundAmount(txn.amount);
-    let moved;
-    try {
-      moved = await PartnerWallet.updateOne({ partnerId }, [
-        {
-          $set: {
-            pendingBalance: {
-              $round: [{ $max: [0, { $subtract: [{ $ifNull: ["$pendingBalance", 0] }, amount] }] }, 2],
-            },
-            withdrawableBalance: {
-              $round: [{ $add: [{ $ifNull: ["$withdrawableBalance", 0] }, amount] }, 2],
-            },
-            lastUpdated: new Date(),
-          },
-        },
-        // balance mirrors the withdrawable bucket.
-        { $set: { balance: "$withdrawableBalance" } },
-      ]);
-    } catch (err) {
-      // Hand the credit back so a later request releases it.
-      await WalletTransaction.updateOne({ _id: txn._id }, { $set: { status: "pending" } });
-      throw err;
-    }
 
-    if (moved.matchedCount === 0) {
+    // 1. Move the money — only if this credit isn't recorded as applied yet.
+    const key = `credit:${txn._id}`;
+    const moved = await PartnerWallet.updateOne({ partnerId, appliedLedgerKeys: { $ne: key } }, [
+      {
+        $set: {
+          pendingBalance: {
+            $round: [{ $max: [0, { $subtract: [{ $ifNull: ["$pendingBalance", 0] }, amount] }] }, 2],
+          },
+          withdrawableBalance: {
+            $round: [{ $add: [{ $ifNull: ["$withdrawableBalance", 0] }, amount] }, 2],
+          },
+          appliedLedgerKeys: {
+            $slice: [
+              { $concatArrays: [{ $ifNull: ["$appliedLedgerKeys", []] }, [{ $literal: key }]] },
+              -LEDGER_MEMORY,
+            ],
+          },
+          lastUpdated: new Date(),
+        },
+      },
+      // balance mirrors the withdrawable bucket.
+      { $set: { balance: "$withdrawableBalance" } },
+    ]);
+
+    if (moved.matchedCount === 0 && !(await PartnerWallet.exists({ partnerId }))) {
       // Wallet vanished mid-release: leave the credit pending, as before.
-      await WalletTransaction.updateOne({ _id: txn._id }, { $set: { status: "pending" } });
       return;
     }
+    // matchedCount 0 with the wallet present = already applied (by an
+    // overlapping request, or before a restart) — just finish step 2.
+
+    // 2. Mark the ledger row released.
+    await WalletTransaction.updateOne({ _id: txn._id, status: "pending" }, { $set: { status: "success" } });
   }
 };
 
@@ -117,6 +132,7 @@ exports.getWallet = async (req, res) => {
     const partnerId = req.partner._id;
 
     await releasePendingEarnings(partnerId);
+    await recoverStuckWithdrawals({ partnerId });
 
     let wallet = await normalizeWallet(partnerId);
 
@@ -215,8 +231,11 @@ exports.requestWithdrawal = async (req, res) => {
     const wallet = await normalizeWallet(partnerId);
     if (!wallet) return res.status(404).json({ success: false, message: "Wallet not found" });
 
-    // Block duplicate pending requests (product rule + cheap pre-check).
-    const existing = await Withdrawal.findOne({ partnerId, status: "PENDING" });
+    // Settle a request a stopped process left half-placed, then block
+    // duplicates (cheap pre-check — the unique open-request index is the real
+    // guard against two simultaneous submissions).
+    await recoverStuckWithdrawals({ partnerId });
+    const existing = await Withdrawal.findOne({ partnerId, status: { $in: ["HOLDING", "PENDING"] } });
     if (existing) {
       return res.status(400).json({
         success: false,
@@ -249,47 +268,14 @@ exports.requestWithdrawal = async (req, res) => {
       });
     }
 
-    // ATOMIC HOLD: reserve the amount out of the withdrawable bucket in a single
-    // guarded update. The `withdrawableBalance: { $gte: amount }` filter means
-    // two concurrent requests can't both pass, and the balance can never be
-    // requested twice or driven negative — the old check-then-create left the
-    // funds sitting in the balance until approval, so a later penalty/debit
-    // could make an already-approved request un-payable (or be spent twice).
-    const held = await PartnerWallet.findOneAndUpdate(
-      { partnerId, withdrawableBalance: { $gte: amount } },
-      [
-        {
-          $set: {
-            withdrawableBalance: {
-              $round: [{ $subtract: [{ $ifNull: ["$withdrawableBalance", 0] }, amount] }, 2],
-            },
-            lastUpdated: new Date(),
-          },
-        },
-        // balance mirrors the withdrawable bucket.
-        { $set: { balance: "$withdrawableBalance" } },
-      ],
-      { new: true }
-    );
-
-    if (!held) {
-      const available = roundAmount(wallet.withdrawableBalance ?? wallet.balance ?? 0);
-      return res.status(400).json({
-        success: false,
-        message: `Insufficient balance. Available: ₹${available}`,
-      });
-    }
-
-    let withdrawal;
+    // Snapshot the verified destination BEFORE reserving any money. The payout
+    // account's sensitive fields are already ciphertext; encryptField /
+    // encryptBankDetails are idempotent, and also cover a row written while no
+    // key was set. In production without FIELD_ENCRYPTION_KEY that plaintext
+    // row is refused here (503) rather than copied into the withdrawal.
+    let destination;
     try {
-      withdrawal = await Withdrawal.create({
-        partnerId,
-        amount,
-        status: "PENDING",
-        balanceHeld: true,
-        // Snapshot the verified destination. The payout account's sensitive
-        // fields are already ciphertext; encryptField/encryptBankDetails are
-        // idempotent, and also cover a row written while no key was set.
+      destination = {
         payoutMethod: payoutAccount.method,
         ...(payoutAccount.method === "UPI"
           ? {
@@ -304,26 +290,37 @@ exports.requestWithdrawal = async (req, res) => {
                 bankName: payoutAccount.bankName || "",
               }),
             }),
+      };
+    } catch (encErr) {
+      if (encErr?.code !== "FIELD_ENCRYPTION_UNAVAILABLE") throw encErr;
+      console.error("[withdrawal] refused: FIELD_ENCRYPTION_KEY is not set");
+      return res.status(503).json({
+        success: false,
+        message: "Withdrawals are temporarily unavailable. Please try again later.",
       });
-    } catch (createErr) {
-      // Creation failed after the hold — return the reserved funds so they
-      // aren't stranded out of the partner's withdrawable balance.
-      await PartnerWallet.findOneAndUpdate(
-        { partnerId },
-        [
-          {
-            $set: {
-              withdrawableBalance: {
-                $round: [{ $add: [{ $ifNull: ["$withdrawableBalance", 0] }, amount] }, 2],
-              },
-              lastUpdated: new Date(),
-            },
-          },
-          { $set: { balance: "$withdrawableBalance" } },
-        ]
-      );
-      throw createErr;
     }
+
+    // Record first, then reserve the money — exactly once, recoverable if the
+    // process stops in between (services/withdrawal.service). The unique
+    // open-request index makes "one pending withdrawal" hold under races; the
+    // `withdrawableBalance >= amount` guard keeps the balance from going
+    // negative or being requested twice.
+    const placed = await placeWithdrawal({ partnerId, amount, destination });
+    if (placed.status === "already_open" || placed.status === "conflict") {
+      return res.status(400).json({
+        success: false,
+        message: "You already have a pending withdrawal request. Wait for it to be processed.",
+      });
+    }
+    if (placed.status !== "held") {
+      const latest = await normalizeWallet(partnerId);
+      const available = roundAmount(latest?.withdrawableBalance ?? latest?.balance ?? 0);
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient balance. Available: ₹${available}`,
+      });
+    }
+    const withdrawal = placed.withdrawal;
 
     res.status(201).json({
       success: true,
@@ -444,7 +441,16 @@ exports.creditWallet = async ({
    SETTLE OUTSTANDING PENALTIES (INTERNAL)
    Collects any PENDING penalty debits (recorded by debitWallet's allowShortfall path
    when the balance was insufficient) from the partner's current withdrawable balance,
-   oldest first. Each collection is atomic ($gte guard) and marks the ledger row settled.
+   oldest first.
+
+   Each deduction is ONE atomic wallet update that only applies while the
+   balance covers the row AND the row's id is not yet in wallet.appliedLedgerIds,
+   recording the id in the same write — then the ledger row is marked settled.
+   Wallet reads and withdrawals both run this, and two of them used to read the
+   same pending penalty, each deduct it, then each mark the one row settled
+   (₹500 − a ₹100 penalty → ₹300). A crash between the two writes leaves the row
+   pending; the next run's deduction is then a no-op and it just finishes the
+   ledger write.
 ===================================================== */
 const settleOutstandingPenalties = async (partnerId) => {
   const owed = await WalletTransaction.find({
@@ -462,19 +468,27 @@ const settleOutstandingPenalties = async (partnerId) => {
       await WalletTransaction.updateOne({ _id: row._id }, { $set: { status: "success" } });
       continue;
     }
-    // Atomically deduct only if the balance fully covers this owed row.
-    const wallet = await PartnerWallet.findOneAndUpdate(
-      { partnerId, withdrawableBalance: { $gte: amt } },
+    // Atomically deduct only if the balance fully covers this owed row and it
+    // hasn't been deducted yet.
+    const key = `penalty:${row._id}`;
+    const deducted = await PartnerWallet.updateOne(
+      { partnerId, withdrawableBalance: { $gte: amt }, appliedLedgerKeys: { $ne: key } },
       {
         $inc: { withdrawableBalance: -amt, balance: -amt, totalWithdrawn: amt },
         $set: { lastUpdated: new Date() },
-      },
-      { new: true }
+        $push: { appliedLedgerKeys: { $each: [key], $slice: -LEDGER_MEMORY } },
+      }
     );
-    if (!wallet) break; // not enough to clear this (or any later, larger) row — stop.
+    if (!deducted.matchedCount) {
+      // Already deducted (an overlapping request, or a run cut off before its
+      // ledger write) → just finish the ledger write below. Otherwise the
+      // balance doesn't cover this (or any later, larger) row — stop.
+      const alreadyApplied = await PartnerWallet.exists({ partnerId, appliedLedgerKeys: key });
+      if (!alreadyApplied) break;
+    }
 
     await WalletTransaction.updateOne(
-      { _id: row._id },
+      { _id: row._id, status: "pending" },
       { $set: { status: "success", description: `${row.description} [settled from later earnings]` } }
     );
   }

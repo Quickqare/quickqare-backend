@@ -48,6 +48,7 @@ const PAYOUT_RETRY_AFTER_MS = 5 * 60 * 1000; // 5 minutes
 // so re-running a partially-credited booking is safe.
 const PAYOUT_MAX_RETRIES = 5;
 const REFUND_SWEEP_INTERVAL_MS = 5 * 60 * 1000; // every 5 minutes
+const WEBHOOK_RETRY_INTERVAL_MS = 60 * 1000; // every minute
 const SLOT_LOCK_CHECK_INTERVAL_MS = 5 * 60 * 1000; // every 5 minutes
 
 // QUEUED bookings (paid 24h+ ahead) are dispatched the evening before — from
@@ -1190,8 +1191,17 @@ function initCronJobs() {
     { name: "enforceAdvanceAckDeadlines", fn: enforceAdvanceAckDeadlines, interval: REMINDER_INTERVAL_MS },
     { name: "sendHelperInviteReminders", fn: sendHelperInviteReminders, interval: REMINDER_INTERVAL_MS },
     { name: "retryPendingPayouts", fn: retryPendingPayouts, interval: PAYOUT_RETRY_INTERVAL_MS },
+    // Interrupted withdrawal requests + approvals/rejections whose wallet
+    // bookkeeping failed (services/withdrawal.service).
+    { name: "sweepWithdrawals", fn: () => require("./withdrawal.service").sweepWithdrawals(), interval: PAYOUT_RETRY_INTERVAL_MS },
     // Pays owed customer refunds through Razorpay (services/autoRefund.service).
     { name: "sweepPendingRefunds", fn: () => require("./autoRefund.service").sweepPendingRefunds(), interval: REFUND_SWEEP_INTERVAL_MS },
+    // Refunds captured payments that belong to no live booking payment
+    // (duplicates, amount mismatches) — services/paymentCapture.service.
+    { name: "sweepUnmatchedPaymentRefunds", fn: () => require("./paymentCapture.service").sweepUnmatchedPaymentRefunds(), interval: REFUND_SWEEP_INTERVAL_MS },
+    // Applies stored Razorpay webhook events that failed or were cut off
+    // (services/webhookEvent.service).
+    { name: "retryWebhookEvents", fn: () => require("./webhookEvent.service").retryWebhookEvents(), interval: WEBHOOK_RETRY_INTERVAL_MS },
     { name: "detectNoShowPartners", fn: detectNoShowPartners, interval: CHECK_INTERVAL_MS },
     // Partner duty (partnerDuty.service): summaries, day-of checks, pauses.
     { name: "sendEveningSummaries", fn: sendEveningSummaries, interval: REMINDER_INTERVAL_MS },

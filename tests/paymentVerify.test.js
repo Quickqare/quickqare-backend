@@ -3,11 +3,13 @@
  *   - reject a forged/invalid Razorpay signature (no free bookings),
  *   - reject verifying someone else's booking (IDOR),
  *   - be idempotent (double-submit can't double-process),
- *   - accept a correctly signed payment.
+ *   - confirm a booking only for a payment Razorpay reports CAPTURED — a valid
+ *     signature alone (authorized, capture pending) is not money in hand,
+ *   - accept a payment on any of the booking's own orders (retried checkout).
  *
- * These all run the REAL controller. The downstream finalize/slot services are
- * mocked so the test stays focused on the security guards and doesn't need the
- * full service graph.
+ * These all run the REAL controller and capture service. Razorpay and the
+ * downstream finalize/slot services are mocked so the test stays focused on
+ * the guards.
  */
 const crypto = require("crypto");
 const mongoose = require("mongoose");
@@ -22,15 +24,20 @@ jest.mock("../services/slotCapacity.service", () => ({
 jest.mock("../services/scheduling_service", () => ({
   buildDateTime: jest.fn(() => new Date()),
 }));
+const mockPaymentsFetch = jest.fn();
+jest.mock("razorpay", () =>
+  jest.fn().mockImplementation(() => ({ payments: { fetch: (...a) => mockPaymentsFetch(...a) } }))
+);
 
 const Booking = require("../models/Booking");
-// The controller populates "Service" refs — register that model so populate works.
-require("../models/service.model");
+const PaymentOrder = require("../models/PaymentOrder");
 const { finalizePaidBooking } = require("../services/paymentFinalize.service");
 const { verifyRazorpayPayment } = require("../controllers/paymentVerify.controller");
 
 const SECRET = "test_secret_key";
 process.env.RAZORPAY_KEY_SECRET = SECRET;
+process.env.RAZORPAY_KEY_ID = "rzp_test_key";
+process.env.PAYMENT_CAPTURE_POLL_MS = "0";
 
 // Minimal mock Express res that records status + body.
 function mockRes() {
@@ -71,29 +78,47 @@ async function makeBooking(overrides = {}) {
   });
 }
 
+function captured(overrides = {}) {
+  return {
+    id: "pay_test_123",
+    order_id: "order_test_123",
+    status: "captured",
+    amount: 50000,
+    currency: "INR",
+    ...overrides,
+  };
+}
+
+function verifyReq(booking, { orderId = "order_test_123", paymentId = "pay_test_123", signature } = {}) {
+  return {
+    user: { _id: booking.user },
+    body: {
+      bookingId: booking._id.toString(),
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: signature || sign(orderId, paymentId),
+    },
+  };
+}
+
 beforeEach(() => {
   finalizePaidBooking.mockClear();
+  finalizePaidBooking.mockResolvedValue({ outcome: "searching" });
+  mockPaymentsFetch.mockReset();
+  mockPaymentsFetch.mockResolvedValue(captured());
 });
 
 describe("verifyRazorpayPayment", () => {
   test("rejects an invalid signature with 400 and never finalizes", async () => {
     const booking = await makeBooking();
-    const req = {
-      user: { _id: booking.user },
-      body: {
-        bookingId: booking._id.toString(),
-        razorpay_order_id: "order_test_123",
-        razorpay_payment_id: "pay_test_123",
-        razorpay_signature: "totally-forged-signature",
-      },
-    };
     const res = mockRes();
 
-    await verifyRazorpayPayment(req, res);
+    await verifyRazorpayPayment(verifyReq(booking, { signature: "totally-forged-signature" }), res);
 
     expect(res.statusCode).toBe(400);
     expect(res.body.success).toBe(false);
     expect(finalizePaidBooking).not.toHaveBeenCalled();
+    expect(mockPaymentsFetch).not.toHaveBeenCalled();
 
     const fresh = await Booking.findById(booking._id);
     expect(fresh.payment.status).toBe("FAILED");
@@ -101,15 +126,8 @@ describe("verifyRazorpayPayment", () => {
 
   test("rejects verifying another user's booking with 403 (IDOR guard)", async () => {
     const booking = await makeBooking();
-    const req = {
-      user: { _id: new mongoose.Types.ObjectId() }, // a different user
-      body: {
-        bookingId: booking._id.toString(),
-        razorpay_order_id: "order_test_123",
-        razorpay_payment_id: "pay_test_123",
-        razorpay_signature: sign("order_test_123", "pay_test_123"),
-      },
-    };
+    const req = verifyReq(booking);
+    req.user = { _id: new mongoose.Types.ObjectId() }; // a different user
     const res = mockRes();
 
     await verifyRazorpayPayment(req, res);
@@ -119,19 +137,10 @@ describe("verifyRazorpayPayment", () => {
   });
 
   test("is idempotent: an already-PAID booking returns success without reprocessing", async () => {
-    const booking = await makeBooking({ payment: { status: "PAID" } });
-    const req = {
-      user: { _id: booking.user },
-      body: {
-        bookingId: booking._id.toString(),
-        razorpay_order_id: "order_test_123",
-        razorpay_payment_id: "pay_test_123",
-        razorpay_signature: sign("order_test_123", "pay_test_123"),
-      },
-    };
+    const booking = await makeBooking({ payment: { status: "PAID", razorpay_order_id: "order_test_123" } });
     const res = mockRes();
 
-    await verifyRazorpayPayment(req, res);
+    await verifyRazorpayPayment(verifyReq(booking), res);
 
     expect(res.body.success).toBe(true);
     expect(finalizePaidBooking).not.toHaveBeenCalled();
@@ -143,42 +152,133 @@ describe("verifyRazorpayPayment", () => {
     // with a genuine signature for that order. Signature is valid, but the order
     // doesn't belong to this booking — must be rejected, never finalized.
     const booking = await makeBooking();
-    const otherOrder = "order_attacker_cheap_999";
-    const req = {
-      user: { _id: booking.user },
-      body: {
-        bookingId: booking._id.toString(),
-        razorpay_order_id: otherOrder,
-        razorpay_payment_id: "pay_attacker_999",
-        razorpay_signature: sign(otherOrder, "pay_attacker_999"),
-      },
-    };
     const res = mockRes();
 
-    await verifyRazorpayPayment(req, res);
+    await verifyRazorpayPayment(
+      verifyReq(booking, { orderId: "order_attacker_cheap_999", paymentId: "pay_attacker_999" }),
+      res
+    );
 
     expect(res.statusCode).toBe(400);
     expect(res.body.success).toBe(false);
     expect(finalizePaidBooking).not.toHaveBeenCalled();
   });
 
-  test("accepts a correctly signed payment and finalizes it", async () => {
+  test("an order recorded for ANOTHER booking can't pay this one", async () => {
     const booking = await makeBooking();
-    const sig = sign("order_test_123", "pay_test_123");
-    const req = {
-      user: { _id: booking.user },
-      body: {
-        bookingId: booking._id.toString(),
-        razorpay_order_id: "order_test_123",
-        razorpay_payment_id: "pay_test_123",
-        razorpay_signature: sig,
-      },
-    };
+    await PaymentOrder.create({
+      orderId: "order_other_booking",
+      bookingId: new mongoose.Types.ObjectId(),
+      purpose: "booking",
+      amountPaise: 4900,
+    });
     const res = mockRes();
 
-    await verifyRazorpayPayment(req, res);
+    await verifyRazorpayPayment(verifyReq(booking, { orderId: "order_other_booking" }), res);
 
+    expect(res.statusCode).toBe(400);
+    expect(finalizePaidBooking).not.toHaveBeenCalled();
+  });
+
+  test("accepts a correctly signed, CAPTURED payment and finalizes it", async () => {
+    const booking = await makeBooking();
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking), res);
+
+    expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
+    expect(mockPaymentsFetch).toHaveBeenCalledWith("pay_test_123");
     expect(finalizePaidBooking).toHaveBeenCalledTimes(1);
+    expect(finalizePaidBooking.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ razorpay_payment_id: "pay_test_123", razorpay_order_id: "order_test_123" })
+    );
+  });
+
+  test("a valid signature for a payment that is only AUTHORIZED is not confirmed (202 pending)", async () => {
+    const booking = await makeBooking();
+    mockPaymentsFetch.mockResolvedValue(captured({ status: "authorized" }));
+    process.env.PAYMENT_CAPTURE_POLLS = "2";
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking), res);
+    delete process.env.PAYMENT_CAPTURE_POLLS;
+
+    expect(res.statusCode).toBe(202);
+    expect(res.body).toEqual(expect.objectContaining({ success: true, pending: true }));
+    expect(mockPaymentsFetch).toHaveBeenCalledTimes(2); // re-checked once
+    expect(finalizePaidBooking).not.toHaveBeenCalled();
+    const fresh = await Booking.findById(booking._id).lean();
+    expect(fresh.payment.status).not.toBe("PAID");
+    expect(fresh.status).toBe("PENDING_PAYMENT");
+  });
+
+  test("Razorpay unreachable → 202 pending, nothing marked paid (webhook settles it)", async () => {
+    const booking = await makeBooking();
+    mockPaymentsFetch.mockRejectedValue(new Error("ETIMEDOUT"));
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking), res);
+
+    expect(res.statusCode).toBe(202);
+    expect(finalizePaidBooking).not.toHaveBeenCalled();
+  });
+
+  test("a FAILED payment is rejected", async () => {
+    const booking = await makeBooking();
+    mockPaymentsFetch.mockResolvedValue(captured({ status: "failed" }));
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking), res);
+
+    expect(res.statusCode).toBe(400);
+    expect(finalizePaidBooking).not.toHaveBeenCalled();
+  });
+
+  test("a captured payment of the wrong amount is not applied and is queued for a full refund", async () => {
+    const booking = await makeBooking();
+    mockPaymentsFetch.mockResolvedValue(captured({ amount: 100 }));
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking), res);
+
+    expect(res.statusCode).toBe(409);
+    expect(finalizePaidBooking).not.toHaveBeenCalled();
+    const po = await PaymentOrder.findOne({ orderId: "order_test_123" }).lean();
+    expect(po).toEqual(
+      expect.objectContaining({ status: "UNMATCHED", refundStatus: "PENDING", paymentId: "pay_test_123" })
+    );
+  });
+
+  test("a payment on an EARLIER order of the same booking (retried checkout) is accepted", async () => {
+    // The booking now carries a newer order id; the customer paid the old one.
+    const booking = await makeBooking({ payment: { razorpay_order_id: "order_new" } });
+    await PaymentOrder.create({ orderId: "order_old", bookingId: booking._id, purpose: "booking", amountPaise: 50000 });
+    await PaymentOrder.create({ orderId: "order_new", bookingId: booking._id, purpose: "booking", amountPaise: 50000 });
+    mockPaymentsFetch.mockResolvedValue(captured({ order_id: "order_old" }));
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking, { orderId: "order_old" }), res);
+
+    expect(res.statusCode).toBe(200);
+    expect(finalizePaidBooking).toHaveBeenCalledTimes(1);
+    expect(finalizePaidBooking.mock.calls[0][1].razorpay_order_id).toBe("order_old");
+    const po = await PaymentOrder.findOne({ orderId: "order_old" }).lean();
+    expect(po.status).toBe("PAID");
+  });
+
+  test("slot expired before the capture → 409 with a refund promise (finalize decides)", async () => {
+    const booking = await makeBooking();
+    finalizePaidBooking.mockResolvedValue({ outcome: "not_payable", reason: "slot_expired" });
+    const res = mockRes();
+
+    await verifyRazorpayPayment(verifyReq(booking), res);
+
+    expect(res.statusCode).toBe(409);
+    expect(res.body.message).toMatch(/no longer available/i);
+    const fresh = await Booking.findById(booking._id).lean();
+    expect(fresh.refundStatus).toBe("PENDING");
+    expect(fresh.refundAmount).toBe(500);
+    expect(fresh.payment.razorpay_payment_id).toBe("pay_test_123");
   });
 });

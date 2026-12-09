@@ -14,7 +14,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          # Same major as the production image (Dockerfile: node:24 LTS).
+          node-version: "24"
           cache: "npm"
       # --include=optional: .npmrc sets omit=optional (keeps firebase-admin's
       # vulnerable optional chain out of the production image), but Jest 30's
@@ -37,6 +38,11 @@ jobs:
   deploy:
     needs: test # blocks deploy on a red test/lint run
     runs-on: ubuntu-latest
+    # One deploy at a time, in push order. A newer push waits for the running
+    # deploy instead of racing it; an older run still waiting is superseded.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
     steps:
       - name: Deploy over SSH
         uses: appleboy/ssh-action@v1.2.0
@@ -48,14 +54,33 @@ jobs:
             set -e
             APP_DIR="${{ secrets.DO_APP_DIR }}"
             cd "${APP_DIR:-/var/www/quickqare-backend}"
-            git pull origin main
+
+            # Deploy EXACTLY the commit the test job checked — never "whatever
+            # main is now". `git pull origin main` used to build any commit that
+            # landed after this run started, under this run's green check.
+            DEPLOY_SHA="${{ github.sha }}"
+            git fetch --prune origin main
+            if [ "$(git rev-parse HEAD)" != "$DEPLOY_SHA" ]; then
+              if git merge-base --is-ancestor "$DEPLOY_SHA" HEAD; then
+                echo "Server already runs a newer commit than $DEPLOY_SHA — nothing to deploy."
+                exit 0
+              fi
+              # Fast-forward only: refuses if the server's checkout has diverged.
+              git merge --ff-only "$DEPLOY_SHA"
+            fi
+            if [ "$(git rev-parse HEAD)" != "$DEPLOY_SHA" ]; then
+              echo "ERROR: checkout is $(git rev-parse HEAD), expected $DEPLOY_SHA" >&2
+              exit 1
+            fi
+            echo "Deploying $DEPLOY_SHA"
+
             docker compose up -d --build
             docker image prune -f
 
             # Post-deploy health gate: wait for the new container to report
             # healthy on /health. If it never does, fail the job LOUDLY so the
             # operator knows the deploy is bad (nginx is already serving the
-            # maintenance page). Roll back with: git checkout <prev-sha> && docker compose up -d --build
+            # maintenance page). Roll back with: git reset --hard <prev-sha> && docker compose up -d --build
             echo "Waiting for backend health…"
             for i in $(seq 1 20); do
               code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4000/health || true)

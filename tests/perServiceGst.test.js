@@ -346,10 +346,7 @@ describe("creating a booking with services at different GST rates", () => {
     user = await User.create({ name: "Asha Roy", phone: "9876500001" });
 
     inserted = null;
-    jest.spyOn(mongoose, "startSession").mockResolvedValue({
-      withTransaction: async (fn) => fn(),
-      endSession: async () => {},
-    });
+    require("./helpers/noTransactionSession").stubTransactions();
     jest.spyOn(Booking, "create").mockImplementation(async ([payload]) => {
       inserted = payload;
       return [{ ...payload, _id: new mongoose.Types.ObjectId() }];

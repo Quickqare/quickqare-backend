@@ -1,12 +1,16 @@
-# Pinned to a specific patch release for reproducible builds (the floating
-# `node:20-alpine` tag silently moves to a new Node/Alpine patch on every rebuild).
+# Node 24 LTS ("Krypton"; security support until 2028-04-30). Node 20 reached
+# end-of-life on 2026-04-30 and gets no more security fixes.
 #
-# HARDEN FURTHER (recommended before launch): pin by immutable digest so a
-# compromised/retagged upstream can't slip in, and scan the image in CI:
-#   docker buildx imagetools inspect node:20.18.1-alpine   # copy the sha256 digest
-#   FROM node:20.18.1-alpine@sha256:<digest>
+# Pinned to a patch release AND its immutable multi-arch digest, so every
+# rebuild uses byte-identical base layers and a retagged upstream can't slip
+# in. Keep the CI node-version (.github/workflows/deploy-digitalocean.yml) and
+# package.json "engines" on the same major.
+#
+# To move to a newer patch (do this for every Node/Alpine security release):
+#   docker buildx imagetools inspect node:<x.y.z>-alpine   # copy the index digest
+#   FROM node:<x.y.z>-alpine@sha256:<digest>
 #   docker scout cves <image>        # or: trivy image <image>
-FROM node:20.18.1-alpine
+FROM node:24.23.0-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
 
 # All calendar-day business logic (cake minLeadDays, baker daily caps,
 # partner unavailableDates) uses server-local time. Alpine defaults to UTC,

@@ -94,10 +94,13 @@ function getTimeLabel(date) {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+// Every grid window (scheduling_service SLOT GRID) the job [startAt, endAt)
+// touches — cut on the shared grid, NOT from the job's own start minute, so
+// any two jobs that overlap in time reserve the same counters.
 function buildSlotWindows(startAt, endAt) {
-  const { SLOT_GAP_MINUTES, addMinutes } = getSchedulingService();
+  const { SLOT_GAP_MINUTES, addMinutes, slotGridFloor } = getSchedulingService();
   const windows = [];
-  for (let cursor = new Date(startAt); cursor < endAt; cursor = addMinutes(cursor, SLOT_GAP_MINUTES)) {
+  for (let cursor = slotGridFloor(startAt); cursor < endAt; cursor = addMinutes(cursor, SLOT_GAP_MINUTES)) {
     const slotStart = new Date(cursor);
     const slotEnd = addMinutes(slotStart, SLOT_GAP_MINUTES);
     windows.push({
@@ -464,6 +467,26 @@ async function markSlotLockPaid(bookingId, { session } = {}) {
   );
 }
 
+// A captured payment may confirm a booking only while its reservation is still
+// live. Atomically converts a PENDING_PAYMENT lock that has NOT passed its
+// deadline into a permanent PAID hold. A lock already PAID counts as held: the
+// same payment's earlier finalize claimed it and was interrupted before the
+// booking write (a cancel in between releases the lock, so a PAID lock is
+// never left behind on a dead booking). An expired, released or missing lock
+// is not held — the booking must not be confirmed on it.
+async function claimSlotLockForPayment(bookingId, now = new Date()) {
+  const claimed = await SlotLock.findOneAndUpdate(
+    { bookingId, status: "PENDING_PAYMENT", expiresAt: { $gt: now } },
+    { $set: { status: "PAID", expiresAt: null } },
+    { new: true }
+  );
+  if (claimed) return { held: true, lock: claimed };
+
+  const existing = await SlotLock.findOne({ bookingId }).select("status expiresAt").lean();
+  if (existing?.status === "PAID") return { held: true, lock: existing };
+  return { held: false, lock: existing || null };
+}
+
 async function releaseSlotCapacityByBookingId(
   bookingId,
   { session, releaseReason = "", onlyIfPendingPayment = false } = {}
@@ -595,6 +618,7 @@ module.exports = {
   SLOT_LOCK_MINUTES,
   buildSlotKey,
   buildSlotWindows,
+  claimSlotLockForPayment,
   cleanupExpiredSlotLocks,
   commitSlotReservation,
   getSlotAvailabilitySnapshot,

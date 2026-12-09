@@ -75,9 +75,19 @@ Interpretation:
 - Site up, users complain about a specific flow → check the log tags below.
 
 Log tags that mean money needs manual attention:
-- `[rzp-webhook] Captured payment for non-payable booking` — customer paid for
-  a dead booking. It's already flagged `refundStatus: PENDING`; refund it in
-  the Razorpay dashboard, then mark it processed in the admin panel.
+- `[payment] captured payment for a booking that can't go ahead` — customer
+  paid for a dead booking (slot expired / cancelled). It's flagged
+  `refundStatus: PENDING` and the auto-refund sweep pays it; only act if
+  `[auto-refund] refunds need manual handling` follows.
+- `PAYMENT_UNMATCHED` — a captured payment that belongs to no live booking
+  payment (duplicate, wrong amount). Recorded in `payment_orders` with
+  `refundStatus: PENDING` and refunded in full by the 5-minute sweep; act on
+  `unmatched payment refunds need manual handling`.
+- `WEBHOOK_EVENT_DEAD` — a stored Razorpay webhook event failed 10 times.
+  Inspect `webhook_events` (`status: "DEAD"`, `lastError`), fix the cause, then
+  set it back to `status: "FAILED", nextAttemptAt: null` to retry.
+- `FIELD_ENCRYPTION_KEY is not set` (at boot) — payout-account saves and
+  withdrawals answer 503 until the key is in `.env`.
 - `COUPON_BUDGET_OVERRUN` — a paid booking got a discount beyond the coupon's
   global cap. Deactivate the coupon in admin, reconcile the overspend.
 - `payoutStatus: "failed"` bookings — partner wallet credits exhausted retries;
@@ -85,13 +95,14 @@ Log tags that mean money needs manual attention:
 
 ## 3. Rollback a bad deploy
 
-Deploys are `git pull` + `docker compose up -d --build` (see the GitHub Action).
-To roll back to the previous commit on the droplet:
+Deploys fast-forward the droplet to the exact commit CI tested, then
+`docker compose up -d --build` (see the GitHub Action). To roll back to the
+previous commit on the droplet:
 
 ```bash
 cd /var/www/quickqare-backend
 git log --oneline -5                # find the last good commit
-git checkout <good-sha>
+git reset --hard <good-sha>         # stays on main; .env is untracked, untouched
 docker compose up -d --build
 curl -s localhost:4000/health
 ```

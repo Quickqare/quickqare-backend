@@ -471,6 +471,13 @@ router.patch("/:id/status", audit("admin.partners.status"), async (req, res) => 
       return fail(res, 404, "NOT_FOUND", "Partner not found", null, { requestId: req.requestId });
     }
 
+    // A blocked partner's open app connection must stop receiving jobs (and
+    // customer details) now, not when it next reconnects.
+    if (status === "BLOCKED") {
+      const { disconnectPartnerSockets } = require("../../../utils/tokenRevocation");
+      disconnectPartnerSockets(partnerId);
+    }
+
     return success(res, updated, { requestId: req.requestId });
   } catch (error) {
     return fail(res, 500, "PARTNER_STATUS_FAILED", "Unable to update partner status", error.message, {
@@ -728,7 +735,7 @@ router.delete("/:id", audit("admin.partners.delete"), async (req, res) => {
         status: { $in: ACTIVE_STATUSES },
       }).select("_id user status").lean(),
       PartnerWallet.findOne({ partnerId: pid }).lean(),
-      Withdrawal.countDocuments({ partnerId: pid, status: "PENDING" }),
+      Withdrawal.countDocuments({ partnerId: pid, status: { $in: ["HOLDING", "PENDING"] } }),
     ]);
 
     if (!partner || partner.isDeleted) {
@@ -816,6 +823,10 @@ router.delete("/:id", audit("admin.partners.delete"), async (req, res) => {
         message: "Your partner account was deleted by admin. Please sign up again.",
       });
     }
+    // ...then close those connections: the room membership must not outlive
+    // the account.
+    const { disconnectPartnerSockets } = require("../../../utils/tokenRevocation");
+    disconnectPartnerSockets(partnerId);
 
     return success(res, {
       deleted: true,

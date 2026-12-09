@@ -17,9 +17,8 @@
  * already-confirmed hand-design booking.
  * =====================================================
  */
-const crypto = require("crypto");
-const Razorpay = require("razorpay");
 const Booking = require("../models/Booking");
+const { getRazorpay, openOrder, toPaise } = require("../services/razorpayGateway.service");
 const Service = require("../models/service.model");
 const { calculatePricing, getPricingSettings, getServicePricingSettings } = require("../utils/pricing");
 const { notifyCustomerOfBookingStatus } = require("../services/pushNotification.service");
@@ -220,11 +219,31 @@ exports.declineGuestAddon = async (req, res) => {
       return res.status(400).json({ success: false, message: "Guest add-on can no longer be declined" });
     }
 
-    booking.status = "CANCELLED";
-    booking.cancelledBy = "user";
-    booking.cancelReason = "Guest mehendi add-on declined by customer";
-    booking.payment.status = "FAILED";
-    await booking.save();
+    // Guarded write (not a full-document save): a payment captured while the
+    // customer was declining must not be overwritten with CANCELLED/FAILED.
+    const declined = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        status: { $in: ["PENDING_APPROVAL", "PENDING_PAYMENT"] },
+        "payment.status": { $ne: "PAID" },
+      },
+      {
+        $set: {
+          status: "CANCELLED",
+          cancelledBy: "user",
+          cancelledAt: new Date(),
+          cancelReason: "Guest mehendi add-on declined by customer",
+          "payment.status": "FAILED",
+        },
+      },
+      { new: true }
+    );
+    if (!declined) {
+      return res.status(409).json({
+        success: false,
+        message: "This guest add-on changed while declining. Please refresh.",
+      });
+    }
 
     if (global.io && booking.partner) {
       global.io.to(`partner_${booking.partner}`).emit("guest_addon_declined", {
@@ -278,20 +297,53 @@ exports.createGuestAddonOrder = async (req, res) => {
       return res.status(500).json({ success: false, message: "Razorpay not configured" });
     }
 
-    const razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-    });
-    const order = await razorpay.orders.create({
-      amount: Math.round(Number(booking.totalAmount || 0) * 100),
-      currency: "INR",
+    // Reuse the add-on's open order on a retry; every order is recorded so a
+    // capture on any of them maps back here (see razorpayGateway.service).
+    const opened = await openOrder({
+      razorpay: getRazorpay(),
+      bookingId: booking._id,
+      purpose: "booking",
+      currentOrderId: booking.payment?.razorpay_order_id,
+      amountPaise: toPaise(booking.totalAmount),
       receipt: `guest_${booking._id}`,
     });
+    if (opened.paidOrder) {
+      try {
+        const { reconcilePaidOrder } = require("../services/paymentCapture.service");
+        await reconcilePaidOrder(opened.paidOrder.id);
+      } catch (reconcileErr) {
+        console.error("[guest-addon] reconcile of paid order failed:", reconcileErr.message);
+      }
+      return res.status(409).json({
+        success: false,
+        alreadyPaid: true,
+        message: "We've already received a payment for this guest add-on. It's being confirmed.",
+      });
+    }
+    const order = opened.order;
 
+    // Guarded write (not a full-document save): never reset a payment the
+    // webhook finalized in the meantime, never revive a declined add-on.
+    const saved = await Booking.updateOne(
+      {
+        _id: booking._id,
+        status: { $in: ["PENDING_APPROVAL", "PENDING_PAYMENT"] },
+        "payment.status": { $ne: "PAID" },
+      },
+      {
+        $set: {
+          status: "PENDING_PAYMENT",
+          "payment.razorpay_order_id": order.id,
+          "payment.status": "PENDING",
+        },
+      }
+    );
+    if (!saved.matchedCount) {
+      return res.status(409).json({ success: false, message: "Guest add-on is not payable" });
+    }
     booking.status = "PENDING_PAYMENT";
     booking.payment.razorpay_order_id = order.id;
     booking.payment.status = "PENDING";
-    await booking.save();
 
     return res.json({
       success: true,
@@ -329,65 +381,32 @@ exports.verifyGuestAddonPayment = async (req, res) => {
       return res.json({ success: true, message: "Payment already verified", bookingId: booking._id });
     }
 
-    // Order binding — the submitted order must be the one we created for THIS
-    // booking, so a valid signature from a cheaper order can't mark this paid.
-    const expectedOrderId = booking.payment?.razorpay_order_id;
-    if (!expectedOrderId || String(razorpay_order_id) !== String(expectedOrderId)) {
-      return res.status(400).json({ success: false, message: "Payment does not match this booking" });
-    }
+    // Order binding + signature, then Razorpay must confirm the money is
+    // CAPTURED before the partner is told to start (an authorized-only payment
+    // can still fall through). The capture is applied by the same code as the
+    // webhook: atomic PAID flip → IN_PROGRESS → partner + customer notified, or
+    // a refund flag if the add-on was declined meanwhile.
+    const { confirmCheckoutPayment, checkoutReply } = require("../services/paymentCapture.service");
+    const result = await confirmCheckoutPayment({
+      booking,
+      purpose: "booking",
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    });
 
-    if (!process.env.RAZORPAY_KEY_SECRET) {
-      return res.status(500).json({ success: false, message: "Payment gateway not configured" });
-    }
-
-    const expectedSignature = crypto
-      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest("hex");
-    const expectedBuf = Buffer.from(expectedSignature);
-    const providedBuf = Buffer.from(String(razorpay_signature));
-    const signatureValid =
-      expectedBuf.length === providedBuf.length &&
-      crypto.timingSafeEqual(expectedBuf, providedBuf);
-
-    if (!signatureValid) {
+    if (result.kind === "bad_signature") {
       await Booking.updateOne(
         { _id: booking._id, "payment.status": { $ne: "PAID" } },
         { $set: { "payment.status": "FAILED" } }
       );
-      return res.status(400).json({ success: false, message: "Invalid payment signature" });
     }
 
-    // Finalize via the shared service so this endpoint and the Razorpay webhook
-    // always run identical logic (atomic PAID flip → IN_PROGRESS → partner +
-    // customer notifications). Idempotent — whichever path lands first wins.
-    const { finalizePaidGuestAddon } = require("../services/paymentFinalize.service");
-    const { outcome } = await finalizePaidGuestAddon(booking, {
-      razorpay_payment_id,
-      razorpay_order_id,
-      razorpay_signature,
+    const reply = checkoutReply(result, {
+      bookingId: booking._id,
+      inactiveMessage: "This guest add-on is no longer active. Your payment will be refunded in full.",
     });
-
-    // Declined/cancelled while the checkout was open — money was captured for a
-    // dead add-on, so queue a refund instead of silently dropping it.
-    if (outcome === "not_payable") {
-      await Booking.updateOne(
-        { _id: booking._id, "payment.status": { $ne: "PAID" }, refundStatus: { $in: ["NONE", null] } },
-        {
-          $set: {
-            "payment.razorpay_payment_id": razorpay_payment_id,
-            refundStatus: "PENDING",
-            refundAmount: Number(booking.totalAmount || 0),
-          },
-        }
-      );
-      return res.status(409).json({
-        success: false,
-        message: "This guest add-on is no longer active. Your payment will be refunded in full.",
-      });
-    }
-
-    return res.json({ success: true, message: "Payment verified", bookingId: booking._id });
+    return res.status(reply.status).json(reply.body);
   } catch (err) {
     console.error("verifyGuestAddonPayment error:", err);
     return res.status(500).json({ success: false, message: "Payment verification failed" });

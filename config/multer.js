@@ -48,9 +48,18 @@ function buildStorage() {
   // Default: Cloudflare R2 (same client/bucket as partner KYC uploads).
   const multerS3 = require("multer-s3");
   const r2Client = require("./r2");
+  // Job-spot selfies (fieldname "selfie" on the booking start-selfie route) are
+  // private photos: the private bucket when configured (utils/sensitiveFileUrl).
+  const isJobSelfie = (req, file) => !req.uploadFolder && file.fieldname === "selfie";
   return multerS3({
     s3: r2Client,
-    bucket: process.env.R2_BUCKET_NAME,
+    bucket: (req, file, cb) =>
+      cb(
+        null,
+        isJobSelfie(req, file)
+          ? require("../utils/sensitiveFileUrl").sensitiveUploadBucket()
+          : process.env.R2_BUCKET_NAME
+      ),
     // Real JPEG/PNG/WebP only, typed from the file's bytes (utils/imageContentType).
     contentType: verifiedImageContentType,
     // Keys are unique and never rewritten (a re-upload mints a new key), so
@@ -60,7 +69,7 @@ function buildStorage() {
     cacheControl: (req, file, cb) =>
       cb(
         null,
-        !req.uploadFolder && file.fieldname === "selfie"
+        isJobSelfie(req, file)
           ? "private, max-age=3600"
           : "public, max-age=31536000, immutable"
       ),

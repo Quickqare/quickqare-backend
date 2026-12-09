@@ -1,6 +1,7 @@
-const Razorpay = require("razorpay");
 const Booking = require("../models/Booking");
 const { releaseSlotCapacityByBookingId } = require("../services/slotCapacity.service");
+const { getRazorpay, openOrder, toPaise } = require("../services/razorpayGateway.service");
+const { reconcilePaidOrder } = require("../services/paymentCapture.service");
 
 /* =====================================================
    CREATE RAZORPAY ORDER
@@ -108,28 +109,55 @@ exports.createOrder = async (req, res) => {
     }
 
     /* =====================
-       CREATE RAZORPAY ORDER
+       OPEN (OR REUSE) THE RAZORPAY ORDER
+       A retried checkout gets the booking's open order back instead of a second
+       one, so one booking can't end up with two payable orders. Every order is
+       recorded (PaymentOrder), so a capture on any of them still finds this
+       booking. toPaise rounds — Razorpay rejects non-integer paise amounts.
     ===================== */
-    const razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-    });
-
-    const order = await razorpay.orders.create({
-      // Math.round — Razorpay rejects non-integer paise amounts. Without this,
-      // a totalAmount like 1180.5 produces 118050.0 (a float) and the order
-      // create silently fails.
-      amount: Math.round(Number(booking.totalAmount || 0) * 100),
-      currency: "INR",
+    const opened = await openOrder({
+      razorpay: getRazorpay(),
+      bookingId: booking._id,
+      purpose: "booking",
+      currentOrderId: booking.payment?.razorpay_order_id,
+      amountPaise: toPaise(booking.totalAmount),
       receipt: `booking_${booking._id}`,
     });
 
+    if (opened.paidOrder) {
+      // The customer already paid this booking's order (the confirmation was
+      // lost). Settle that payment now instead of charging them again.
+      try {
+        await reconcilePaidOrder(opened.paidOrder.id);
+      } catch (reconcileErr) {
+        console.error("[payment] reconcile of paid order failed:", reconcileErr.message);
+      }
+      return res.status(409).json({
+        success: false,
+        alreadyPaid: true,
+        message: "We've already received a payment for this booking. It's being confirmed — please check My Bookings.",
+      });
+    }
+
+    const order = opened.order;
+
     /* =====================
        SAVE ORDER ID
+       Guarded write (not a full-document save): a payment finalized by the
+       webhook between our read and this write must never be reset to PENDING.
     ===================== */
+    const saved = await Booking.updateOne(
+      { _id: booking._id, status: "PENDING_PAYMENT", "payment.status": { $ne: "PAID" } },
+      { $set: { "payment.razorpay_order_id": order.id, "payment.status": "PENDING" } }
+    );
+    if (!saved.matchedCount) {
+      return res.status(409).json({
+        success: false,
+        message: "Booking is not eligible for payment",
+      });
+    }
     booking.payment.razorpay_order_id = order.id;
     booking.payment.status = "PENDING";
-    await booking.save();
 
     return res.json({
       success: true,

@@ -17,7 +17,6 @@ const {
   markOnTheWay: bookingMarkOnTheWay,
 } = require("./booking.controller");
 const { deriveH3Cell } = require("../utils/h3");
-const { fileToPublicUrl } = require("../utils/fileUrl");
 const { getSensitiveFileUrl } = require("../utils/sensitiveFileUrl");
 const { jobContact } = require("../utils/receiverContact");
 const {
@@ -532,6 +531,8 @@ exports.getAvailableServicesForLocation = async (req, res) => {
  * =====================================================
  */
 exports.uploadMySelfie = async (req, res) => {
+  const { discardUploadedFile, deleteStoredSensitiveFile } = require("../utils/uploadCleanup");
+  let keepFile = false;
   try {
     if (!req.partner?._id) {
       return res.status(401).json({ success: false, message: "Partner auth required" });
@@ -540,22 +541,38 @@ exports.uploadMySelfie = async (req, res) => {
       return res.status(400).json({ success: false, message: "Selfie image is required" });
     }
 
-    // Stored URL of the uploaded selfie (R2 / Cloudinary / local — see utils/fileUrl).
-    const selfieUrl = fileToPublicUrl(req, req.file);
+    // What to store: "r2private:<key>" on the private bucket (no public link
+    // exists), else the public URL — see utils/sensitiveFileUrl.
+    const { sensitiveFileRef } = require("../utils/sensitiveFileUrl");
+    const selfieUrl = sensitiveFileRef(req, req.file);
 
-    req.partner.selfieUrl = selfieUrl;
-    req.partner.selfieVerificationStatus = "PENDING";
-    req.partner.selfieRejectionReason = "";
-    await req.partner.save();
+    // Targeted write; the pre-image is the selfie this one replaces.
+    const before = await Partner.findOneAndUpdate(
+      { _id: req.partner._id },
+      { $set: { selfieUrl, selfieVerificationStatus: "PENDING", selfieRejectionReason: "" } },
+      { new: false }
+    )
+      .select("selfieUrl")
+      .lean();
+    if (!before) {
+      return res.status(404).json({ success: false, message: "Partner not found" });
+    }
+    keepFile = true;
+    if (before.selfieUrl && before.selfieUrl !== selfieUrl) {
+      deleteStoredSensitiveFile(before.selfieUrl);
+    }
 
-    // Hand the client a viewable URL. When R2_PRIVATE_UPLOADS is on this is a
-    // short-lived signed URL; otherwise it's the stored URL unchanged.
+    // Hand the client a viewable URL: a short-lived signed URL for a private
+    // reference (or with R2_PRIVATE_UPLOADS on), else the stored URL.
     const viewableUrl = await getSensitiveFileUrl(selfieUrl);
 
     return res.json({ success: true, selfieUrl: viewableUrl, selfieVerificationStatus: "PENDING" });
   } catch (err) {
     console.error("uploadMySelfie error:", err);
     return res.status(500).json({ success: false, message: "Failed to upload selfie" });
+  } finally {
+    // Refused or failed after the file was stored → remove it.
+    if (!keepFile) await discardUploadedFile(req.file);
   }
 };
 
@@ -1012,6 +1029,10 @@ exports.deletePartnerAccount = async (req, res) => {
     partner.deletedAt = new Date();
     partner.deleteReason = reason;
     await partner.save();
+
+    // Close any open app connections for the deleted account.
+    const { disconnectPartnerSockets } = require("../utils/tokenRevocation");
+    disconnectPartnerSockets(partnerId);
 
     res.json({ success: true, message: "Account deleted successfully" });
   } catch (err) {

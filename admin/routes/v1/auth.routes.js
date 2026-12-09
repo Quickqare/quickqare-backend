@@ -47,24 +47,29 @@ const nextRefreshExpiry = (session) =>
 const revokeSession = (sessionId) =>
   AdminSession.updateOne({ _id: sessionId }, { $set: { isRevoked: true, revokedAt: new Date() } });
 
-// How the current refresh token is remembered on the session.
+// How the current refresh token is remembered on the session: a SHA-256 of
+// the WHOLE token, compared in constant time — for every session, whatever the
+// client says about itself.
 //
 // bcrypt reads only the first 72 bytes of its input, and every refresh token
 // (a JWT) begins with the same 72: the header plus `{"type":"refresh","sub":"…`.
-// So a bcrypt hash of one refresh token matches ALL of them, and rotating the
-// token never invalidated the old one. A coordinated session (see /refresh)
-// stores a SHA-256 of the whole token instead — the right tool for a long,
-// signed value. Sessions from older panel builds keep bcrypt and behave exactly
-// as before: there, two open tabs share one token and depend on that.
+// A bcrypt hash of one refresh token therefore matched ALL of them, so
+// rotating the token never invalidated the old one. bcrypt used to be kept for
+// sessions whose panel build didn't send `refreshCoordinated` (older builds,
+// or browsers without Web Locks) — the client picked its own security level,
+// and a copied refresh token from such a session kept working after the real
+// admin refreshed. Sessions still holding a bcrypt hash are ended at their
+// next refresh (the admin signs in again once).
 const SHA256_PREFIX = "sha256:";
 const refreshTokenDigest = (token) =>
   SHA256_PREFIX + crypto.createHash("sha256").update(token).digest("hex");
 
-const hashRefreshToken = (token, coordinated) =>
-  coordinated ? refreshTokenDigest(token) : bcrypt.hash(token, 10);
+const hashRefreshToken = (token) => refreshTokenDigest(token);
+
+const isLegacyRefreshHash = (stored) => !String(stored || "").startsWith(SHA256_PREFIX);
 
 const refreshTokenMatches = (token, stored) => {
-  if (!String(stored || "").startsWith(SHA256_PREFIX)) return bcrypt.compare(token, stored || "");
+  if (isLegacyRefreshHash(stored)) return false;
   const expected = Buffer.from(stored);
   const actual = Buffer.from(refreshTokenDigest(token));
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
@@ -259,10 +264,10 @@ router.post("/verify-2fa", authLimiter, async (req, res) => {
       role: admin.role,
       sessionId: String(session._id),
     });
-    // Sent by admin panel builds that keep every tab on one refresh token —
-    // see the reuse check in /refresh.
+    // Recorded for diagnostics only (panel builds that keep every tab on one
+    // refresh token send it). It no longer changes how the token is checked.
     session.refreshCoordinated = req.body.refreshCoordinated === true;
-    session.refreshTokenHash = await hashRefreshToken(refreshToken, session.refreshCoordinated);
+    session.refreshTokenHash = hashRefreshToken(refreshToken);
     session.refreshExpiresAt = nextRefreshExpiry(session);
     session.twoFaCodeHash = null;
     session.challengeExpiresAt = null;
@@ -328,24 +333,31 @@ router.post("/refresh", authLimiter, async (req, res) => {
       });
     }
 
-    const matches = await refreshTokenMatches(refreshToken, session.refreshTokenHash);
+    if (isLegacyRefreshHash(session.refreshTokenHash)) {
+      // A session from before full-token checking: its stored bcrypt hash
+      // can't tell its current refresh token from an old copy, so it is ended
+      // rather than refreshed. The admin signs in again once.
+      await revokeSession(session._id);
+      await logAuthEvent(req, "admin.auth.refresh", "legacy_session_expired", {
+        adminUserId: String(session.adminUserId),
+      });
+      return fail(res, 401, "SESSION_EXPIRED", "Your session has ended. Please sign in again.", null, {
+        requestId: req.requestId,
+      });
+    }
+
+    const matches = refreshTokenMatches(refreshToken, session.refreshTokenHash);
     if (!matches) {
       // A correctly signed token for this session that is no longer the current
-      // one: it was rotated away, and someone is replaying it. When the admin
-      // panel keeps all its tabs on one token that can only be a copy made
-      // elsewhere, so the whole session is ended — the thief and the admin both
-      // sign in again, and only the admin can. (A session from an older panel
-      // build never gets here: its bcrypt hash matches any of its tokens.)
-      if (session.refreshCoordinated) {
-        await revokeSession(session._id);
-        await logAuthEvent(req, "admin.auth.refresh", "refresh_token_reuse", {
-          adminUserId: String(session.adminUserId),
-        });
-        return fail(res, 401, "REFRESH_REUSED", "This session was ended for security. Please sign in again.", null, {
-          requestId: req.requestId,
-        });
-      }
-      return fail(res, 401, "REFRESH_MISMATCH", "Refresh token mismatch", null, {
+      // one: it was rotated away, and someone is replaying it. The admin panel
+      // keeps all its tabs on one token, so this can only be a copy made
+      // elsewhere — the whole session is ended. The thief and the admin both
+      // sign in again, and only the admin can.
+      await revokeSession(session._id);
+      await logAuthEvent(req, "admin.auth.refresh", "refresh_token_reuse", {
+        adminUserId: String(session.adminUserId),
+      });
+      return fail(res, 401, "REFRESH_REUSED", "This session was ended for security. Please sign in again.", null, {
         requestId: req.requestId,
       });
     }
@@ -367,9 +379,22 @@ router.post("/refresh", authLimiter, async (req, res) => {
       role: admin.role,
       sessionId: String(session._id),
     });
-    session.refreshTokenHash = await hashRefreshToken(nextRefreshToken, session.refreshCoordinated);
-    session.refreshExpiresAt = nextRefreshExpiry(session);
-    await session.save();
+    // Rotate atomically: only the request still holding the CURRENT token can
+    // swap it. Two requests racing with the same token can't both walk away
+    // with a fresh pair — the loser is treated like any replayed token.
+    const rotated = await AdminSession.updateOne(
+      { _id: session._id, isRevoked: false, refreshTokenHash: session.refreshTokenHash },
+      { $set: { refreshTokenHash: hashRefreshToken(nextRefreshToken), refreshExpiresAt: nextRefreshExpiry(session) } }
+    );
+    if (!rotated.matchedCount) {
+      await revokeSession(session._id);
+      await logAuthEvent(req, "admin.auth.refresh", "refresh_token_reuse", {
+        adminUserId: String(session.adminUserId),
+      });
+      return fail(res, 401, "REFRESH_REUSED", "This session was ended for security. Please sign in again.", null, {
+        requestId: req.requestId,
+      });
+    }
 
     return success(
       res,

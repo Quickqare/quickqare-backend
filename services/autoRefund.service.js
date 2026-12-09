@@ -96,6 +96,7 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
   const awaitingApproval = await Refund.exists({ bookingId, status: "REQUESTED" });
   if (awaitingApproval && !adminId) return { status: "skipped", reason: "awaiting_admin_approval" };
 
+  const claimedAt = new Date();
   const claimed = await Booking.findOneAndUpdate(
     {
       _id: bookingId,
@@ -161,8 +162,13 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
       refundId = items[items.length - 1]?.id || null;
     }
 
+    // Close the booking's refund ONLY if what it owes is still exactly what
+    // this run paid. Finance may have added more while the call to Razorpay
+    // was in flight; the old update checked just refundStatus and marked the
+    // whole (larger) total PROCESSED, and closed every refund record — the
+    // newer amount was recorded as paid without ever being sent.
     const done = await Booking.findOneAndUpdate(
-      { _id: bookingId, refundStatus: "PENDING" },
+      { _id: bookingId, refundStatus: "PENDING", refundAmount: claimed.refundAmount },
       {
         $set: {
           refundStatus: "PROCESSED",
@@ -178,10 +184,30 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
       .select("user refundAmount")
       .lean();
 
-    await Refund.updateMany(
-      { bookingId, status: "REQUESTED" },
-      { $set: { status: "COMPLETED", processedAt: new Date() } }
-    );
+    let partial = false;
+    if (!done) {
+      // The amount owed grew meanwhile: record what WAS paid back and leave
+      // the rest PENDING for the next run (which sends only the shortfall).
+      // A successful send isn't a failed attempt, so the try is handed back.
+      const progressed = await Booking.updateOne(
+        { _id: bookingId, refundStatus: "PENDING" },
+        {
+          $set: {
+            refundedAmount: round2(claimed.refundAmount),
+            refundProcessingAt: null,
+            refundLastError: null,
+            "payment.razorpay_refund_id": refundId || null,
+          },
+          $inc: { refundAttempts: -1 },
+        }
+      );
+      partial = progressed.matchedCount > 0;
+    }
+
+    // Close exactly the refund records this payout covered; a newer one stays
+    // open with its amount still owed.
+    const { closeRefundRecordsCoveredBy } = require("../admin/services/refund.service");
+    await closeRefundRecordsCoveredBy(bookingId, claimed.refundAmount, claimedAt);
     await BookingTimeline.create({
       bookingId,
       eventType: "REFUND_COMPLETED",
@@ -191,9 +217,11 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
 
     if (done) {
       notifyCustomer(done.user, "REFUND_INITIATED", bookingId, { refundAmount: done.refundAmount });
+    } else if (partial && sendPaise > 0) {
+      notifyCustomer(claimed.user, "REFUND_INITIATED", bookingId, { refundAmount: sendPaise / 100 });
     }
-    logger.info("[auto-refund] refund sent", { bookingId: String(bookingId), refundId, sendPaise });
-    return { status: "processed", refundId, amountInr: sendPaise / 100 };
+    logger.info("[auto-refund] refund sent", { bookingId: String(bookingId), refundId, sendPaise, partial });
+    return { status: "processed", refundId, amountInr: sendPaise / 100, ...(partial ? { partial: true } : {}) };
   } catch (err) {
     const message = err?.error?.description || err?.message || "Razorpay refund failed";
     await releaseClaim(bookingId, message);
@@ -251,14 +279,27 @@ async function sweepPendingRefunds() {
  */
 async function handleRefundWebhook(eventType, refund) {
   const paymentId = refund?.payment_id;
-  if (!paymentId) return;
+  if (!paymentId || !refund?.id) return;
   const booking = await Booking.findOne({ "payment.razorpay_payment_id": paymentId })
     .select("_id user refundStatus refundedAmount refundAmount")
     .lean();
   if (!booking) return; // not a main booking payment (e.g. an estimate) — nothing to sync
   const amountInr = Number(refund.amount || 0) / 100;
 
+  // Each gateway refund's state change is applied once. Razorpay may deliver
+  // the same notification more than once (and the webhook store retries);
+  // the booking records "<refund id>:<event>" in the SAME atomic write that
+  // applies it, so a repeat finds it there and changes nothing. A repeated
+  // refund.failed used to subtract the same amount from refundedAmount again,
+  // wiping out part of a separate refund that DID succeed.
+  const eventKey = `${refund.id}:${eventType}`;
+
   if (eventType === "refund.processed") {
+    const marked = await Booking.updateOne(
+      { _id: booking._id, refundGatewayEvents: { $ne: eventKey } },
+      { $push: { refundGatewayEvents: eventKey } }
+    );
+    if (!marked.modifiedCount) return; // already handled
     await BookingTimeline.create({
       bookingId: booking._id,
       eventType: "REFUND_COMPLETED",
@@ -269,19 +310,26 @@ async function handleRefundWebhook(eventType, refund) {
   }
 
   if (eventType === "refund.failed") {
-    await Booking.updateOne(
-      { _id: booking._id },
+    // Subtract from the STORED total in the same write (not a value read
+    // earlier), and only if this refund's failure isn't recorded yet.
+    const applied = await Booking.updateOne({ _id: booking._id, refundGatewayEvents: { $ne: eventKey } }, [
       {
         $set: {
           refundStatus: "PENDING",
-          refundedAmount: Math.max(0, round2(Number(booking.refundedAmount || 0) - amountInr)),
+          refundedAmount: {
+            $max: [0, { $round: [{ $subtract: [{ $ifNull: ["$refundedAmount", 0] }, amountInr] }, 2] }],
+          },
           refundProcessedAt: null,
           refundProcessingAt: null,
           refundAttempts: MAX_ATTEMPTS, // stop auto retries; a person handles it
-          refundLastError: `Razorpay refund ${refund.id} failed`,
+          refundLastError: { $literal: `Razorpay refund ${refund.id} failed` },
+          refundGatewayEvents: {
+            $concatArrays: [{ $ifNull: ["$refundGatewayEvents", []] }, [{ $literal: eventKey }]],
+          },
         },
-      }
-    );
+      },
+    ]);
+    if (!applied.modifiedCount) return; // already handled
     await BookingTimeline.create({
       bookingId: booking._id,
       eventType: "REFUND_REQUESTED",

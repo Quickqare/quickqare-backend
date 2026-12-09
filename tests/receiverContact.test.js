@@ -530,10 +530,7 @@ describe("creating a booking", () => {
   let inserted;
   beforeEach(() => {
     inserted = null;
-    jest.spyOn(mongoose, "startSession").mockResolvedValue({
-      withTransaction: async (fn) => fn(),
-      endSession: async () => {},
-    });
+    require("./helpers/noTransactionSession").stubTransactions();
     jest.spyOn(Booking, "create").mockImplementation(async ([payload]) => {
       inserted = payload;
       return [{ ...payload, _id: new mongoose.Types.ObjectId() }];

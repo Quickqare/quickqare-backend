@@ -22,6 +22,13 @@ const refundSchema = new mongoose.Schema(
       required: true,
     },
     processedAt: { type: Date, default: null },
+    // The booking's refundAmount right after this record was added to it.
+    // refundAmount only ever grows, so a payout that brought the booking's
+    // paid-back total to X covered exactly the records with this ≤ X — that is
+    // how a payout closes the records it paid and leaves a newer one open
+    // (admin/services/refund.service closeRefundRecordsCoveredBy). null on
+    // records from before this field existed.
+    refundTotalAfterInr: { type: Number, default: null },
   },
   { timestamps: true }
 );

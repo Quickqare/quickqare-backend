@@ -259,8 +259,34 @@ setSocketIO(io);
 // Optional JWT auth on handshake — clients that send a token get
 // socket.verifiedPartnerId / socket.verifiedUserId attached.
 // Clients without a token still connect (backward compat).
-const { handshakeAuth, partnerSocketAllowed, userSocketAllowed } = require("./socket/handshakeAuth");
+const {
+  handshakeAuth,
+  partnerSocketAllowed,
+  userSocketAllowed,
+  recheckPartnerSocket,
+  revalidateConnectedSockets,
+  endSocketSession,
+} = require("./socket/handshakeAuth");
 io.use(handshakeAuth);
+
+// Authorization is granted at room-join, so re-apply the account rules to
+// every open socket on a timer: a blocked/deleted account, a password change,
+// a logout on another device or an expired token closes the connection within
+// one interval even when nothing called disconnect explicitly.
+const SOCKET_REVALIDATE_MS = Math.max(
+  30 * 1000,
+  Number(process.env.SOCKET_REVALIDATE_MS) || 5 * 60 * 1000
+);
+const socketRevalidateTimer = setInterval(() => {
+  revalidateConnectedSockets(io).catch((err) =>
+    logger.error("socket revalidation failed", { error: err.message })
+  );
+}, SOCKET_REVALIDATE_MS);
+socketRevalidateTimer.unref();
+
+// setTimeout can't wait longer than ~24.8 days; tokens further out are closed
+// by the periodic revalidation once they expire.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 // Short-lived dedup sets: prevent double-fire of acceptJob / rejectJob on flaky
 // networks. Key = `${partnerId}:${bookingId}`, cleared after 5 s.
@@ -268,6 +294,21 @@ const acceptJobDedup = new Set();
 const rejectJobDedup = new Set();
 
 io.on("connection", (socket) => {
+
+  // Close the connection when its token expires — the handshake checked
+  // expiry only once.
+  let expiryTimer = null;
+  if (Number(socket.authTokenExp) > 0) {
+    const msLeft = Number(socket.authTokenExp) * 1000 - Date.now();
+    if (msLeft <= 0) {
+      endSocketSession(socket, "token_expired");
+      return;
+    }
+    if (msLeft <= MAX_TIMER_MS) {
+      expiryTimer = setTimeout(() => endSocketSession(socket, "token_expired"), msLeft);
+      expiryTimer.unref?.();
+    }
+  }
 
   /* ======================
      USER ROOM
@@ -324,6 +365,8 @@ io.on("connection", (socket) => {
         socket.emit("error", { event: "acknowledgeJob", message: "Authentication required" });
         return;
       }
+      // The partner id was cached at room-join — recheck the account now.
+      if (!(await recheckPartnerSocket(socket))) return;
 
       const booking = await Booking.findById(bookingId).select(
         "partner additionalPartners status user"
@@ -377,6 +420,8 @@ io.on("connection", (socket) => {
         socket.emit("error", { event: "acceptJob", message: "Authentication required" });
         return;
       }
+      // The partner id was cached at room-join — recheck the account now.
+      if (!(await recheckPartnerSocket(socket))) return;
 
       // Dedup: ignore rapid duplicate fires from the same partner+booking
       const dedupKey = `${socket.partnerId}:${bookingId}`;
@@ -420,6 +465,8 @@ io.on("connection", (socket) => {
         socket.emit("error", { event: "rejectJob", message: "Authentication required" });
         return;
       }
+      // The partner id was cached at room-join — recheck the account now.
+      if (!(await recheckPartnerSocket(socket))) return;
 
       // Dedup rapid duplicate fires (same as acceptJob): without it, two
       // rejectJob events racing before the status flips to SEARCHING could both
@@ -492,6 +539,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("disconnect", () => {
+    if (expiryTimer) clearTimeout(expiryTimer);
     logger.debug("Socket disconnected", { socketId: socket.id });
   });
 });

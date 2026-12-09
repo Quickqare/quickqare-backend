@@ -155,8 +155,26 @@ describe("what still blocks deleting the account", () => {
     expect((await User.findById(user._id).lean()).isDeleted).toBe(false);
   });
 
+  test("a paid booking waiting for the customer to reschedule (after a partner no-show)", async () => {
+    const user = await makeUser();
+    await makeBooking(user, { status: "NEEDS_RESCHEDULING" });
+
+    const res = await del(user);
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toMatchObject({ code: "ACTIVE_BOOKING" });
+    expect((await User.findById(user._id).lean()).isDeleted).toBe(false);
+  });
+
+  test("a guest add-on waiting for the customer's approval", async () => {
+    const user = await makeUser();
+    await makeBooking(user, { status: "PENDING_APPROVAL", origin: "partner_onspot", payment: { status: "PENDING" } });
+
+    expect((await del(user)).body).toMatchObject({ code: "ACTIVE_BOOKING" });
+  });
+
   test("every in-flight status", async () => {
-    for (const status of ["QUEUED", "SEARCHING", "ASSIGNED", "PARTNER_ACCEPTED", "ON_THE_WAY", "ARRIVED", "IN_PROGRESS", "NO_PARTNER_AVAILABLE"]) {
+    for (const status of ["PENDING_ASSIGNMENT", "QUEUED", "SEARCHING", "ASSIGNING_LOCK", "ASSIGNED", "CONFIRMED", "PARTNER_ACCEPTED", "ON_THE_WAY", "ARRIVED", "IN_PROGRESS", "NO_PARTNER_AVAILABLE", "NEEDS_RESCHEDULING"]) {
       const user = await makeUser();
       await makeBooking(user, { status });
 
@@ -244,4 +262,38 @@ test("a payment that lands while the checkouts are being cancelled keeps the acc
   expect(res.body).toMatchObject({ code: "ACTIVE_BOOKING" });
   expect((await Booking.findById(abandoned._id).lean()).status).toBe("SEARCHING");
   expect((await User.findById(user._id).lean()).isDeleted).toBe(false);
+});
+
+describe("personal data erased with the account", () => {
+  test("saved addresses and profile edit history are removed; bookings are kept", async () => {
+    const Address = require("../models/Address");
+    const user = await makeUser();
+    await User.updateOne(
+      { _id: user._id },
+      { $push: { profileEdits: { date: new Date(), changes: { name: { from: "Asha Old", to: "Asha" } } } } }
+    );
+    await Address.create({
+      user: user._id,
+      address: "12 Park Street",
+      pincode: "700016",
+      latitude: 22.55,
+      longitude: 88.35,
+      houseDetails: "Flat 4B",
+      receiverName: "Mother",
+      receiverPhone: "9876511111",
+    });
+    const other = await makeUser();
+    await Address.create({ user: other._id, address: "1 Elsewhere", pincode: "700001", latitude: 22.5, longitude: 88.3 });
+    const finished = await makeBooking(user, { status: "COMPLETED" });
+
+    const res = await del(user);
+
+    expect(res.statusCode).toBe(200);
+    expect(await Address.countDocuments({ user: user._id })).toBe(0);
+    expect(await Address.countDocuments({ user: other._id })).toBe(1);
+    const after = await User.findById(user._id).lean();
+    expect(after.profileEdits).toEqual([]);
+    expect(after.phone).toBe(`deleted_${user._id}`);
+    expect(await Booking.exists({ _id: finished._id })).toBeTruthy();
+  });
 });

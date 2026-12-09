@@ -62,10 +62,48 @@ function disconnectSocketsUsingToken(token) {
   return closed;
 }
 
+// Close a partner's open Socket.IO connections the moment their account stops
+// being allowed (blocked, deleted, password changed). With issuedBefore (ms),
+// only sockets whose token was issued before that time are closed — after a
+// password change, a device already signed in with the new password stays.
+function disconnectPartnerSockets(partnerId, { issuedBefore = null } = {}) {
+  const io = global.io;
+  if (!io || !partnerId) return 0;
+  let closed = 0;
+  for (const socket of io.of("/").sockets.values()) {
+    if (socket.verifiedPartnerId !== String(partnerId)) continue;
+    if (issuedBefore && Number(socket.partnerTokenIssuedAt) * 1000 >= Number(issuedBefore)) continue;
+    try {
+      socket.emit("session_ended", { reason: "account_changed" });
+    } catch (_) { /* best-effort */ }
+    socket.disconnect(true);
+    closed += 1;
+  }
+  return closed;
+}
+
+// Same for a customer (blocked or deleted).
+function disconnectUserSockets(userId) {
+  const io = global.io;
+  if (!io || !userId) return 0;
+  let closed = 0;
+  for (const socket of io.of("/").sockets.values()) {
+    if (socket.verifiedUserId !== String(userId)) continue;
+    try {
+      socket.emit("session_ended", { reason: "account_changed" });
+    } catch (_) { /* best-effort */ }
+    socket.disconnect(true);
+    closed += 1;
+  }
+  return closed;
+}
+
 module.exports = {
   hashToken,
   revokeToken,
   revokeIfValid,
   isTokenRevoked,
   disconnectSocketsUsingToken,
+  disconnectPartnerSockets,
+  disconnectUserSockets,
 };

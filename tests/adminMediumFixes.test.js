@@ -417,19 +417,50 @@ describe("sessions (fix 11)", () => {
     expect(logged.metadata).toContain("refresh_token_reuse");
   });
 
-  test("a session from an older panel build behaves exactly as before", async () => {
-    // Older builds let two tabs share one refresh token and each refresh on
-    // its own. That only ever worked because the old hash matched any token of
-    // the session, so it must keep working until those tabs are reloaded.
+  test("the whole token is checked for EVERY session — not only when the panel says it coordinates", async () => {
+    // Sessions that didn't send refreshCoordinated used to keep a bcrypt hash,
+    // which reads only the token's first 72 bytes (identical for every refresh
+    // token of a session): an old copy kept working after rotation.
     const { tokens } = await signIn();
+    const { sid } = jwt.decode(tokens.refreshToken);
+    expect((await AdminSession.findById(sid).select("+refreshTokenHash").lean()).refreshTokenHash).toMatch(/^sha256:/);
 
-    const tabA = await refresh(tokens.refreshToken);
-    const tabB = await refresh(tokens.refreshToken);
-    expect(tabA.status).toBe(200);
-    expect(tabB.status).toBe(200);
+    const rotated = await refresh(tokens.refreshToken);
+    expect(rotated.status).toBe(200);
+    const replay = await refresh(tokens.refreshToken);
+    expect(replay.status).toBe(401);
+    expect(replay.code).toBe("REFRESH_REUSED");
+    expect((await refresh(rotated.data.refreshToken)).status).toBe(401);
+  });
 
-    expect((await api("GET", "/auth/me", tabA.data.accessToken)).status).toBe(200);
-    expect((await api("GET", "/auth/me", tabB.data.accessToken)).status).toBe(200);
+  test("a session still holding a legacy bcrypt hash is ended at its next refresh", async () => {
+    const { tokens } = await signIn();
+    const { sid } = jwt.decode(tokens.refreshToken);
+    await AdminSession.collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(sid) },
+      { $set: { refreshTokenHash: await require("bcrypt").hash(tokens.refreshToken, 4) } }
+    );
+
+    const res = await refresh(tokens.refreshToken);
+    expect(res.status).toBe(401);
+    expect(res.code).toBe("SESSION_EXPIRED");
+    expect((await AdminSession.findById(sid).lean()).isRevoked).toBe(true);
+  });
+
+  test("every refresh token is unique, even two issued in the same second", async () => {
+    const { tokens } = await signIn();
+    const first = await refresh(tokens.refreshToken);
+    const second = await refresh(first.data.refreshToken); // no wait in between
+    expect(second.status).toBe(200);
+    expect(second.data.refreshToken).not.toBe(first.data.refreshToken);
+    expect(jwt.decode(second.data.refreshToken).jti).toBeTruthy();
+  });
+
+  test("two requests racing with the same token can't both get a fresh pair", async () => {
+    const { tokens } = await signIn();
+    const [a, b] = await Promise.all([refresh(tokens.refreshToken), refresh(tokens.refreshToken)]);
+    const ok = [a, b].filter((r) => r.status === 200);
+    expect(ok.length).toBeLessThanOrEqual(1);
   });
 
   test("a session ends 30 days after sign-in however often it is refreshed", async () => {

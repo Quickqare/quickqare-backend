@@ -160,9 +160,12 @@ router.patch(
 );
 
 // Partner uploads on-site selfie (required before start when admin flag is on)
+// Assignment + status are checked BEFORE the file is accepted, so a refused
+// request never leaves a photo in storage.
 router.post(
   "/start-selfie/:bookingId",
   partnerAuth,
+  bookingController.authorizeStartSelfieUpload,
   upload.single("selfie"),
   bookingController.uploadStartSelfie
 );

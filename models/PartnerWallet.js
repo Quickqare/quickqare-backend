@@ -73,6 +73,29 @@ const partnerWalletSchema = new mongoose.Schema(
     },
 
     /* =====================
+       APPLIED LEDGER KEYS
+       One key per balance change already applied to this wallet, e.g.
+         credit:<ledger id>     matured credit moved into withdrawableBalance
+         penalty:<ledger id>    owed penalty deducted
+         wd-hold:<withdrawal>   withdrawal amount reserved
+         wd-void:<withdrawal>   abandoned request: its hold may never apply
+         wd-return:<withdrawal> rejected withdrawal's hold returned
+         wd-paid:<withdrawal>   approved withdrawal booked as withdrawn
+       Every balance update checks for and records its key in the same atomic
+       write, so each change happens exactly once however many requests race,
+       and a run cut off before its second document write (ledger row,
+       withdrawal record) can finish later without applying twice — the
+       recovery-safe alternative to a multi-document transaction
+       (controllers/partnerWallet.controller, services/withdrawal.service).
+       The newest 500 are kept. Internal: never returned.
+    ===================== */
+    appliedLedgerKeys: {
+      type: [String],
+      default: undefined,
+      select: false,
+    },
+
+    /* =====================
        LAST UPDATED
     ===================== */
     lastUpdated: {

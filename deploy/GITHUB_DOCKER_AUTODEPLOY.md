@@ -58,15 +58,21 @@ You need these GitHub repository secrets (Repo -> Settings -> Secrets and variab
 Workflow file:
 - `.github/workflows/deploy-digitalocean.yml`
 
-On each push to `main`, it will:
-- `git pull`
+On each push to `main`, after lint + tests pass, it will:
+- fetch and fast-forward the droplet to **exactly the commit that was tested**
+  (`github.sha`) — never a newer commit that landed meanwhile; it refuses if the
+  droplet's checkout has diverged, and skips if a newer commit is already live
 - `docker compose up -d --build`
+- wait for `/health`
+
+Deploys run one at a time (`concurrency: production-deploy`).
 
 ### 3) Typical redeploy command (manual on droplet)
 
 ```bash
 cd /var/www/quickqare-backend
-git pull origin main
+git fetch origin main
+git merge --ff-only <sha-that-passed-CI>   # or origin/main if you've checked it
 docker compose up -d --build
 docker image prune -f
 ```

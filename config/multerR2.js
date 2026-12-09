@@ -17,7 +17,10 @@ const fileFilter = (_req, file, cb) => {
 const r2Upload = multer({
   storage: multerS3({
     s3: r2Client,
-    bucket: process.env.R2_BUCKET_NAME,
+    // The private bucket (R2_PRIVATE_BUCKET_NAME) when configured — no public
+    // URL exists for these files at all; else the media bucket (legacy). Read
+    // per upload. See utils/sensitiveFileUrl.
+    bucket: (_req, _file, cb) => cb(null, require("../utils/sensitiveFileUrl").sensitiveUploadBucket()),
     // Real JPEG/PNG/WebP only, typed from the file's bytes (utils/imageContentType).
     contentType: verifiedImageContentType,
     // Everything here is a personal photo (partner selfie / ID): never let a

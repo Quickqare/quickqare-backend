@@ -546,8 +546,25 @@ partnerSchema.pre("save", async function (next) {
   // A changed password ends every existing session (partnerAuth / the socket
   // room join reject tokens issued before this). Back-dated a second because
   // JWT iat is in whole seconds — the login right after a reset must pass.
-  if (!this.isNew) this.passwordChangedAt = new Date(Date.now() - 1000);
+  if (!this.isNew) {
+    this.passwordChangedAt = new Date(Date.now() - 1000);
+    this.$locals.passwordChanged = true;
+  }
   next();
+});
+
+// ...and closes the open app connections those sessions hold, right away
+// (sockets authorise once at room-join). A device already signed in with the
+// new password keeps its connection.
+partnerSchema.post("save", function () {
+  if (!this.$locals?.passwordChanged) return;
+  this.$locals.passwordChanged = false;
+  try {
+    const { disconnectPartnerSockets } = require("../utils/tokenRevocation");
+    disconnectPartnerSockets(this._id, { issuedBefore: new Date(this.passwordChangedAt).getTime() });
+  } catch (_) {
+    // Best-effort: the periodic socket revalidation catches anything missed.
+  }
 });
 
 module.exports = mongoose.model("Partner", partnerSchema);

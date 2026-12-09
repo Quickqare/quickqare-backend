@@ -2,7 +2,7 @@ const Booking = require("../models/Booking");
 const logger = require("../utils/logger");
 const { assignBooking } = require("./assignmentEngine");
 const { buildDateTime } = require("./scheduling_service");
-const { markSlotLockPaid } = require("./slotCapacity.service");
+const { claimSlotLockForPayment, releaseSlotCapacityByBookingId } = require("./slotCapacity.service");
 const { recordCouponRedemption } = require("./coupon.service");
 
 /**
@@ -49,7 +49,7 @@ async function finalizePaidGuestAddon(booking, payment = {}) {
     }
     // Declined/cancelled before the payment landed — the caller must flag the
     // captured money for refund, never reactivate the add-on.
-    return { outcome: "not_payable", booking: fresh || booking };
+    return { outcome: "not_payable", reason: "booking_closed", booking: fresh || booking };
   }
 
   if (global.io) {
@@ -82,15 +82,29 @@ async function finalizePaidGuestAddon(booking, payment = {}) {
  * paths on this one function prevents the divergent-implementation bug the
  * codebase has hit before.
  *
- * The update is also guarded on the booking NOT being CANCELLED/COMPLETED: a
+ * The booking is only confirmed while its slot reservation can still be
+ * claimed: the SlotLock must be PENDING_PAYMENT and not past its deadline (or
+ * already converted to PAID by an earlier, interrupted run of this same
+ * finalize). The verify route used to check the deadline itself while the
+ * webhook did not, so the same late payment could be refunded by one route and
+ * confirmed — on a reservation that may already be released — by the other.
+ * Now the deadline decision lives here and both routes share it. A lapsed or
+ * released reservation cancels the booking (guarded) and returns
+ * { outcome: "not_payable", reason: "slot_expired" }.
+ *
+ * The PAID write is also guarded on the booking NOT being CANCELLED/COMPLETED: a
  * booking cancelled between the caller's read and this write (user cancel,
- * expiry cron) must never be resurrected into an assignable state whose slot
- * reservation is already released. That case returns outcome "not_payable" and
- * the caller is responsible for flagging the captured money for refund.
+ * expiry cron) must never be resurrected into an assignable state. That case
+ * gives the reservation back and returns { outcome: "not_payable", reason:
+ * "booking_closed" }. For either not_payable the caller flags the captured
+ * money for refund.
+ *
+ * Callers must only pass a payment Razorpay has confirmed CAPTURED (see
+ * services/paymentCapture.service — the single entry point for that).
  *
  * @param {object} booking  A loaded Booking mongoose document (already ownership/status checked by caller where relevant).
  * @param {object} payment  { razorpay_payment_id, razorpay_order_id, razorpay_signature }
- * @returns {Promise<{ outcome: "already_paid" | "queued" | "searching" | "in_progress" | "not_payable", booking: object }>}
+ * @returns {Promise<{ outcome: "already_paid" | "queued" | "searching" | "in_progress" | "not_payable", reason?: string, booking: object }>}
  */
 async function finalizePaidBooking(booking, payment = {}) {
   // Guest add-ons have their own activation path (pre-assigned partner already
@@ -109,8 +123,36 @@ async function finalizePaidBooking(booking, payment = {}) {
 
   const newStatus = hoursToService > 24 ? "QUEUED" : "PENDING_ASSIGNMENT";
 
-  // ATOMIC: only the first caller (client verify OR webhook) flips to PAID, and
-  // only while the booking is still alive (see doc comment above).
+  // 1. Claim the slot reservation for this payment (see doc comment above).
+  const reservation = await claimSlotLockForPayment(booking._id);
+  if (!reservation.held) {
+    const fresh = await Booking.findById(booking._id).select("status payment").lean();
+    if (fresh?.payment?.status === "PAID") {
+      return { outcome: "already_paid", booking };
+    }
+    // The hold lapsed or was released before the money landed — this booking
+    // can't go ahead. Cancel it (only while still unpaid) and make sure an
+    // expired-but-unreleased hold gives its capacity back.
+    await Booking.updateOne(
+      { _id: booking._id, status: "PENDING_PAYMENT", "payment.status": { $ne: "PAID" } },
+      {
+        $set: {
+          status: "CANCELLED",
+          cancelledBy: "system",
+          cancelledAt: new Date(),
+          cancelReason: "Payment received after slot lock expired",
+        },
+      }
+    );
+    await releaseSlotCapacityByBookingId(booking._id, {
+      releaseReason: "payment_after_lock_expiry",
+      onlyIfPendingPayment: true,
+    });
+    return { outcome: "not_payable", reason: "slot_expired", booking: fresh || booking };
+  }
+
+  // 2. ATOMIC: only the first caller (client verify OR webhook) flips to PAID,
+  // and only while the booking is still alive (see doc comment above).
   const updatedBooking = await Booking.findOneAndUpdate(
     {
       _id: booking._id,
@@ -135,13 +177,15 @@ async function finalizePaidBooking(booking, payment = {}) {
       // Another path already finalized this booking — nothing to do.
       return { outcome: "already_paid", booking };
     }
-    // Booking died (cancelled) between the caller's read and this write — the
-    // captured money must be refunded, not resurrected into a booking whose
-    // slot reservation is gone.
-    return { outcome: "not_payable", booking: fresh || booking };
+    // Booking died (cancelled) after we claimed its reservation — give the
+    // reservation back (a no-op if the canceller already released it); the
+    // captured money must be refunded, not resurrected into a dead booking.
+    await releaseSlotCapacityByBookingId(booking._id, {
+      releaseReason: "payment_lost_to_cancel",
+    });
+    return { outcome: "not_payable", reason: "booking_closed", booking: fresh || booking };
   }
 
-  await markSlotLockPaid(updatedBooking._id);
   // Targeted update (not a full-doc save) so a concurrent writer can't be
   // clobbered by stale in-memory state.
   await Booking.updateOne(

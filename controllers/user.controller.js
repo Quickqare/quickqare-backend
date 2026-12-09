@@ -194,33 +194,24 @@ const deleteAccount = async (req, res) => {
       return res.status(400).json({ success: false, message: "Account already deleted" });
     }
 
-    // Block if active/upcoming bookings exist. PENDING_PAYMENT is deliberately
-    // not in this list: a checkout the customer started and never paid for is not
-    // "an upcoming booking". It is hidden from their bookings (they can't see it,
-    // let alone cancel it) and lingers up to 48 h until the stale-booking cron
-    // removes it — which used to block deleting the account for that long. Those
-    // are cancelled below instead. (A guest add-on still waiting for payment IS
-    // visible to the customer, who can pay or decline it, so it still blocks.)
-    const activeBookingStatuses = [
-      "PENDING_ASSIGNMENT",
-      "QUEUED",
-      "SEARCHING",
-      "ASSIGNING_LOCK",
-      "ASSIGNED",
-      "CONFIRMED",
-      "NO_PARTNER_AVAILABLE",
-      "PARTNER_ACCEPTED",
-      "ON_THE_WAY",
-      "ARRIVED",
-      "IN_PROGRESS",
-    ];
+    // Block while ANY booking is unfinished — everything except COMPLETED and
+    // CANCELLED. This used to be a list of "active" statuses, and it missed
+    // NEEDS_RESCHEDULING (a paid booking after a partner no-show, waiting for
+    // the customer to pick a new slot or cancel for a refund) and
+    // PENDING_APPROVAL (a guest add-on waiting for the customer's decision):
+    // the account could be deleted with a booking that only the customer can
+    // move forward. Listing what's finished instead means a status added later
+    // blocks by default.
+    // One exception: a checkout the customer started and never paid for
+    // (PENDING_PAYMENT, customer-initiated) is not "an upcoming booking". It is
+    // hidden from their bookings and lingers up to 48 h until the stale-booking
+    // cron removes it — those are cancelled below instead. (A guest add-on
+    // still waiting for payment IS visible to the customer, so it blocks.)
     const findActiveBooking = () =>
       Booking.findOne({
         user: userId,
-        $or: [
-          { status: { $in: activeBookingStatuses } },
-          { status: "PENDING_PAYMENT", origin: "partner_onspot" },
-        ],
+        status: { $nin: ["COMPLETED", "CANCELLED"] },
+        $nor: [{ status: "PENDING_PAYMENT", origin: { $ne: "partner_onspot" } }],
       }).lean();
     const refuseActiveBooking = () =>
       res.status(400).json({
@@ -293,7 +284,25 @@ const deleteAccount = async (req, res) => {
     user.isDeleted = true;
     user.deletedAt = new Date();
     user.deleteReason = reason;
+    // Profile edit history holds every earlier name/email/gender — personal
+    // data with no purpose once the account is gone.
+    user.profileEdits = [];
     await user.save();
+
+    // What else is erased vs kept (retention decision):
+    //   ERASED  saved addresses — house details, GPS, receiver names and phone
+    //           numbers kept only to pre-fill future bookings.
+    //   KEPT    bookings, payments, refunds and complaints — tax/accounting and
+    //           dispute records. A booking keeps its service address and any
+    //           OTHER person named as the receiver for that visit; the
+    //           customer's own name/phone/email are only on the User record,
+    //           erased above.
+    const Address = require("../models/Address");
+    await Address.deleteMany({ user: userId });
+
+    // Close any open app connections for the deleted account.
+    const { disconnectUserSockets } = require("../utils/tokenRevocation");
+    disconnectUserSockets(userId);
 
     res.json({ success: true, message: "Account deleted successfully" });
   } catch (error) {

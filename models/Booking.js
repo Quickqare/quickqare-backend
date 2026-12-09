@@ -611,6 +611,12 @@ const bookingSchema = new mongoose.Schema(
     refundProcessingAt: { type: Date, default: null },
     refundAttempts: { type: Number, default: 0 },
     refundLastError: { type: String, default: null },
+    // "<razorpay refund id>:<event>" for every refund.processed /
+    // refund.failed notification already applied to this booking. Razorpay
+    // can deliver the same notification more than once; each one is applied
+    // in the same atomic write that records it, so it counts exactly once
+    // (services/autoRefund.service handleRefundWebhook). Internal.
+    refundGatewayEvents: { type: [String], default: undefined, select: false },
 
     /* ======================
        ARRIVAL TRACKING

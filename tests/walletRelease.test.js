@@ -134,6 +134,59 @@ test("wallet reads don't write stale balances over concurrent credits", async ()
   expect(await balances()).toEqual({ withdrawable: 300.3, pending: 0, balance: 300.3 });
 });
 
+test("a restart AFTER the money moved but before the ledger write is finished on the next read — no lost or double earnings", async () => {
+  const matured = await pendingJobPayment(500, 49);
+
+  // The process dies right after step 1 (wallet updated, id recorded): the
+  // ledger write never happens.
+  const spy = jest
+    .spyOn(WalletTransaction, "updateOne")
+    .mockImplementationOnce(() => Promise.reject(new Error("process killed")));
+  const crashed = mockRes();
+  await getWallet({ partner: { _id: partnerId } }, crashed);
+  spy.mockRestore();
+  expect(crashed.statusCode).toBe(500);
+
+  // Money already moved; the row is still pending (not "released" without money).
+  expect(await balances()).toEqual({ withdrawable: 500, pending: 0, balance: 500 });
+  expect(await ledgerStatus(matured)).toBe("pending");
+
+  // Next read completes the release without moving the money again.
+  await readWallet();
+  await readWallet();
+  expect(await balances()).toEqual({ withdrawable: 500, pending: 0, balance: 500 });
+  expect(await ledgerStatus(matured)).toBe("success");
+});
+
+test("a restart BEFORE the money moved leaves the credit pending and the next read releases it once", async () => {
+  const matured = await pendingJobPayment(400, 49);
+
+  const spy = jest
+    .spyOn(PartnerWallet, "updateOne")
+    .mockImplementationOnce(() => Promise.reject(new Error("process killed")));
+  const crashed = mockRes();
+  await getWallet({ partner: { _id: partnerId } }, crashed);
+  spy.mockRestore();
+
+  // The ledger row is only marked released after the money moves, so a stop
+  // here (the old code had already flipped it to "success") leaves it pending.
+  expect(await ledgerStatus(matured)).toBe("pending");
+  expect(await balances()).toEqual({ withdrawable: 0, pending: 400, balance: 0 });
+
+  await readWallet();
+  expect(await balances()).toEqual({ withdrawable: 400, pending: 0, balance: 400 });
+  expect(await ledgerStatus(matured)).toBe("success");
+});
+
+test("the wallet's internal release record is never returned to the partner app", async () => {
+  await pendingJobPayment(250, 49);
+  const wallet = await readWallet();
+  expect(wallet.withdrawableBalance).toBe(250);
+  expect(wallet.appliedLedgerKeys).toBeUndefined();
+  const raw = await PartnerWallet.collection.findOne({ partnerId });
+  expect(raw.appliedLedgerKeys).toHaveLength(1);
+});
+
 test("a legacy balance-only wallet keeps its balance when normalized", async () => {
   // A wallet from before the withdrawable/pending buckets existed.
   await PartnerWallet.collection.replaceOne({ partnerId }, { partnerId, balance: 750, totalEarnings: 750 });

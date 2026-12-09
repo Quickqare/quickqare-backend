@@ -142,7 +142,21 @@ async function recordRefundOwed({ bookingId, amountInr, reason, adminId }) {
     reason: why,
     status: "REQUESTED",
     requestedByAdminId: adminId,
+    refundTotalAfterInr: round2(updated.refundAmount),
   });
+
+  // A payout that finished between the booking write above and this record
+  // may already have paid it (it covered the new total). Close it now instead
+  // of leaving a paid refund looking unpaid.
+  const now = await Booking.findById(bookingId).select("refundStatus refundAmount refundedAmount").lean();
+  const paidBack = now?.refundStatus === "PROCESSED" ? Number(now.refundAmount || 0) : Number(now?.refundedAmount || 0);
+  if (paidBack + 0.005 >= round2(updated.refundAmount)) {
+    await Refund.updateOne(
+      { _id: refund._id, status: "REQUESTED" },
+      { $set: { status: "COMPLETED", processedAt: new Date() } }
+    );
+    refund.status = "COMPLETED";
+  }
   await BookingTimeline.create({
     bookingId,
     eventType: "REFUND_REQUESTED",
@@ -151,6 +165,27 @@ async function recordRefundOwed({ bookingId, amountInr, reason, adminId }) {
   });
 
   return { refund, booking: updated };
+}
+
+/**
+ * Close the REQUESTED refund records a payout actually covered: those whose
+ * amount was part of the booking's refund total when that payout brought the
+ * paid-back total up to `coveredTotalInr`. A record added later (a newer
+ * amount, still owed) stays REQUESTED. Records from before refundTotalAfterInr
+ * existed are judged by creation time instead.
+ */
+async function closeRefundRecordsCoveredBy(bookingId, coveredTotalInr, coveredAt) {
+  return Refund.updateMany(
+    {
+      bookingId,
+      status: "REQUESTED",
+      $or: [
+        { refundTotalAfterInr: { $lte: round2(coveredTotalInr) + 0.005 } },
+        { refundTotalAfterInr: null, createdAt: { $lte: coveredAt } },
+      ],
+    },
+    { $set: { status: "COMPLETED", processedAt: new Date() } }
+  );
 }
 
 /**
@@ -180,12 +215,10 @@ async function settleRefund({ bookingId, referenceId, adminId }) {
 
   const settledAmount = Math.max(0, round2(Number(before.refundAmount || 0) - Number(before.refundedAmount || 0)));
 
-  // A refund requested by hand has its own record — close it too, so the
-  // booking and the Refund doc agree the money is back.
-  await Refund.updateMany(
-    { bookingId, status: "REQUESTED" },
-    { $set: { status: "COMPLETED", processedAt: new Date() } }
-  );
+  // A refund requested by hand has its own record — close the ones this
+  // settlement covered, so the booking and the Refund docs agree. A record
+  // added after the settlement stays open (it isn't paid).
+  await closeRefundRecordsCoveredBy(bookingId, before.refundAmount, new Date());
   await BookingTimeline.create({
     bookingId,
     eventType: "REFUND_COMPLETED",
@@ -201,4 +234,4 @@ async function settleRefund({ bookingId, referenceId, adminId }) {
   };
 }
 
-module.exports = { REFUND_ALL_PAID, recordRefundOwed, settleRefund, round2 };
+module.exports = { REFUND_ALL_PAID, recordRefundOwed, settleRefund, closeRefundRecordsCoveredBy, round2 };

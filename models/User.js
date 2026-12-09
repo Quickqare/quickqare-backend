@@ -73,6 +73,16 @@ const userSchema = new mongoose.Schema(
       },
     }],
 
+    // Bumped inside every booking-creation transaction. Its only job is to make
+    // two simultaneous checkouts by this customer conflict, so the unpaid-
+    // booking limit is counted one at a time (controllers/booking.controller
+    // assertUnpaidLimitInTransaction). Internal.
+    checkoutSeq: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+
     // Account deletion (soft delete — data anonymised, not hard-deleted)
     isDeleted: {
       type: Boolean,

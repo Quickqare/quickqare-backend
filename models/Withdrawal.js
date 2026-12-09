@@ -28,11 +28,31 @@ const withdrawalSchema = new mongoose.Schema(
     /* =====================
        STATUS
     ===================== */
+    // HOLDING — being placed: the amount is still being reserved. Never shown
+    // to finance as payable; becomes PENDING once the money is held, or is
+    // removed if it never was (services/withdrawal.service).
     status: {
       type: String,
-      enum: ["PENDING", "APPROVED", "REJECTED"],
+      enum: ["HOLDING", "PENDING", "APPROVED", "REJECTED"],
       default: "PENDING",
       index: true,
+    },
+
+    // true while HOLDING or PENDING. A unique index on { partnerId } over open
+    // requests enforces "one pending withdrawal per partner" in the database —
+    // the read-then-create check let two simultaneous submissions both through.
+    isOpen: {
+      type: Boolean,
+      default: false,
+    },
+
+    // APPROVED/REJECTED only: false until the wallet + ledger side of that
+    // decision is written. A failure leaves it false and the action is
+    // completed by a retry or the withdrawal cron — the request is never
+    // reopened. null on requests decided before this existed.
+    bookkeepingDone: {
+      type: Boolean,
+      default: null,
     },
 
     /* =====================
@@ -120,5 +140,10 @@ const withdrawalSchema = new mongoose.Schema(
    PERFORMANCE INDEXES
 ===================== */
 withdrawalSchema.index({ partnerId: 1, createdAt: -1 });
+withdrawalSchema.index(
+  { partnerId: 1 },
+  { unique: true, name: "one_open_withdrawal_per_partner", partialFilterExpression: { isOpen: true } }
+);
+withdrawalSchema.index({ status: 1, bookkeepingDone: 1 });
 
 module.exports = mongoose.model("Withdrawal", withdrawalSchema);

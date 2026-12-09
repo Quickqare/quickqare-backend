@@ -18,25 +18,49 @@
    - Idempotent: encryptField() is a no-op on an already-encrypted value, so a
      snapshot copied from an already-encrypted source (Partner → Withdrawal)
      is never double-encrypted.
-   - Fail-safe for dev/CI: if no key is configured, both functions pass the
-     value through unchanged and log a one-time warning. At-rest encryption is
-     simply OFF until the key is set — nothing breaks.
+   - FAIL CLOSED in production: with NODE_ENV=production and no key,
+     encryptField() THROWS (code FIELD_ENCRYPTION_UNAVAILABLE) instead of
+     handing back plaintext, so no bank account number / IFSC / UPI id is ever
+     written unencrypted — the payout-account save and withdrawal endpoints
+     answer 503 until the key is set. Everything else in the app keeps
+     working. index.js logs the missing key loudly at startup.
+   - Dev/CI (any other NODE_ENV): no key → values pass through unchanged
+     with a one-time warning.
+   - Rows written in plaintext before the key existed stay plaintext until
+     rewritten: scripts/encryptPayoutFields.js encrypts them in place.
 ========================================================= */
 
 const crypto = require("crypto");
 
 const PREFIX = "enc:v1:";
 
+class FieldEncryptionUnavailableError extends Error {
+  constructor() {
+    super("FIELD_ENCRYPTION_KEY is not set — refusing to store sensitive fields in plaintext");
+    this.name = "FieldEncryptionUnavailableError";
+    this.code = "FIELD_ENCRYPTION_UNAVAILABLE";
+  }
+}
+
+// Plaintext fallback is only for dev/CI.
+function encryptionRequired() {
+  return process.env.NODE_ENV === "production";
+}
+
+function isFieldEncryptionReady() {
+  return Boolean(process.env.FIELD_ENCRYPTION_KEY);
+}
+
 let warned = false;
 function getKey() {
   const raw = process.env.FIELD_ENCRYPTION_KEY;
   if (!raw) {
-    if (!warned) {
+    if (!warned && !encryptionRequired()) {
       warned = true;
       // eslint-disable-next-line no-console
       console.warn(
         "[field-crypto] FIELD_ENCRYPTION_KEY not set — sensitive fields (bank " +
-          "details) are stored in PLAINTEXT. Set it in production."
+          "details) are stored in PLAINTEXT. Allowed outside production only."
       );
     }
     return null;
@@ -56,7 +80,10 @@ function encryptField(plain) {
   if (isEncrypted(text)) return text;
 
   const key = getKey();
-  if (!key) return text; // no key → store plaintext (dev/CI)
+  if (!key) {
+    if (encryptionRequired()) throw new FieldEncryptionUnavailableError();
+    return text; // no key → store plaintext (dev/CI only)
+  }
 
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
@@ -137,6 +164,8 @@ function maskUpiId(value) {
 }
 
 module.exports = {
+  FieldEncryptionUnavailableError,
+  isFieldEncryptionReady,
   encryptField,
   decryptField,
   encryptBankDetails,
