@@ -216,6 +216,7 @@ app.use("/api/auth", require("./routes/userOtp.routes"));
 app.use("/api/user", require("./routes/user.routes"));
 app.use("/api/complaints", require("./routes/complaint.routes"));
 app.use("/api/referral", require("./routes/referral.routes"));
+app.use("/api/wallet", require("./routes/wallet.routes"));
 app.use("/api/booking", require("./routes/booking.routes"));
 app.use("/api/partner/auth", require("./routes/partnerAuth.routes"));
 app.use("/api/partner", require("./routes/partner.routes"));

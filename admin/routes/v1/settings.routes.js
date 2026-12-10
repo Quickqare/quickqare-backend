@@ -87,6 +87,14 @@ router.patch("/settings", manageSettings, audit("admin.settings.update"), async 
       if (p.taxPercent         !== undefined) settings.pricing.taxPercent         = clampPct(p.taxPercent);
     }
 
+    // Customer credits: the share of a bill they may pay for. 0 = can't be
+    // spent; capped at 90 so every booking still has something to pay. A blank
+    // or non-numeric value is ignored rather than read as 0.
+    const maxPercent = req.body.wallet?.maxPercentPerBooking;
+    if (maxPercent !== undefined && maxPercent !== null && maxPercent !== "" && Number.isFinite(Number(maxPercent))) {
+      settings.wallet.maxPercentPerBooking = Math.max(0, Math.min(90, Math.round(Number(maxPercent))));
+    }
+
     // Cancellation (flat partner penalty for cancelling after arriving). ≥ 0.
     if (req.body.cancellation !== undefined && typeof req.body.cancellation === "object") {
       const c = req.body.cancellation;

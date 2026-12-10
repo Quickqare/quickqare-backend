@@ -186,7 +186,7 @@ function buildBookingWindow(booking) {
   return { startAt, endAt, durationMinutes };
 }
 
-async function getEligibleUnitsForWindow(booking, slotStart, slotEnd, scope, session) {
+async function getEligiblePartnersForWindow(booking, slotStart, slotEnd, scope, session) {
   const { findEligiblePartnersForBooking } = getSchedulingService();
   const hubMode = Boolean(scope?.hubCells && scope.hubCells.length);
 
@@ -221,7 +221,7 @@ async function getEligibleUnitsForWindow(booking, slotStart, slotEnd, scope, ses
     }
   );
 
-  return candidates.length;
+  return candidates;
 }
 
 async function getSlotAvailabilitySnapshot(
@@ -231,7 +231,8 @@ async function getSlotAvailabilitySnapshot(
   session,
   { readOnly = false } = {}
 ) {
-  const requiredCount = Math.max(Number((await computeRequiredPartners(booking))?.requiredCount) || 1, 1);
+  const teamPack = await computeRequiredPartners(booking);
+  const requiredCount = Math.max(Number(teamPack?.requiredCount) || 1, 1);
   // Hub path is active only when the flag is on AND this booking has a derived
   // h3Cell — mirrors the assignment engine. Bookings without a cell (legacy,
   // or created before the flag flipped) keep the pincode/zone scope.
@@ -249,7 +250,10 @@ async function getSlotAvailabilitySnapshot(
     categoryIds: scopeCategoryIds,
   });
   const { scopeKey } = scope;
-  const eligibleUnits = await getEligibleUnitsForWindow(booking, slotStart, slotEnd, scope, session);
+  const candidates = await getEligiblePartnersForWindow(booking, slotStart, slotEnd, scope, session);
+  const eligibleUnits = candidates.length;
+  // Headcount alone isn't enough: the team must also cover every service.
+  const canStaff = Boolean(getSchedulingService().planTeamAssignment(candidates, teamPack));
   const dateKey = normalizeDateKey(slotStart);
   const time = getTimeLabel(slotStart);
   // Key capacity by zone (hub in H3 mode), not raw pincode, so every pincode
@@ -293,6 +297,7 @@ async function getSlotAvailabilitySnapshot(
     requiredCount,
     eligibleUnits,
     availableUnits,
+    canStaff,
     capacity,
   };
 }
@@ -339,7 +344,7 @@ async function prepareSlotReservation(booking) {
     // by other bookings. The availableUnits check is advisory (commit's guarded
     // $inc is the real gate) but it turns the common contention case — many
     // customers racing one slot — into a cheap pre-transaction 409.
-    if (snapshot.eligibleUnits < requiredCount || snapshot.availableUnits < requiredCount) {
+    if (!snapshot.canStaff || snapshot.availableUnits < requiredCount || snapshot.eligibleUnits < requiredCount) {
       const error = new Error("Selected slot is no longer available");
       error.statusCode = 409;
       throw error;

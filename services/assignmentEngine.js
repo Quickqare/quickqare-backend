@@ -9,6 +9,7 @@ const {
   computeTeamPackForBooking,
   planTeamAssignment,
   partnerFitsBin,
+  teamCoversCart,
 } = require("./scheduling_service");
 const {
   resolveZoneForPincode,
@@ -435,12 +436,15 @@ async function assignBooking(bookingId, opts = {}) {
       const claimDate = booking.scheduledDate;
       const claimTime = booking.scheduledTime;
       const selectedTeam = []; // { partner, bin } in slot order (lead first)
+      const selectedEntries = [];
       const claimedIds = new Set();
       const failedClaimIds = new Set();
 
-      for (const { bin } of stagePlan) {
+      for (const { entry: planned, bin } of stagePlan) {
         let claimedForBin = null;
-        for (const entry of rankedPartners) {
+        // The planned partner first (the plan picked them to cover the cart),
+        // then anyone else who fits the bin if a parallel booking took them.
+        for (const entry of [planned, ...rankedPartners]) {
           const candidateId = String(entry.partner._id);
           if (claimedIds.has(candidateId) || failedClaimIds.has(candidateId)) continue;
           if (!partnerFitsBin(entry, bin)) continue;
@@ -459,6 +463,7 @@ async function assignBooking(bookingId, opts = {}) {
           if (claimed) {
             claimedForBin = claimed;
             claimedIds.add(candidateId);
+            selectedEntries.push(entry);
             break;
           }
           failedClaimIds.add(candidateId);
@@ -469,11 +474,14 @@ async function assignBooking(bookingId, opts = {}) {
 
       const selectedPartners = selectedTeam.map((t) => t.partner);
 
-      // Couldn't lock a capable partner for every bin — parallel assignments
-      // won the race for the rest. Release whatever we did grab (sync rebuilds
+      // Couldn't lock a capable partner for every bin, or the substitutes we got
+      // don't cover every service — parallel assignments won the race. Release whatever we did grab (sync rebuilds
       // busySlots from committed bookings, dropping our uncommitted claim) and
       // widen to the next stage. A half-staffed team is worse than retrying.
-      if (selectedTeam.length < stagePlan.length) {
+      if (
+        selectedTeam.length < stagePlan.length ||
+        !teamCoversCart(selectedEntries, teamPack.requiredServiceIds)
+      ) {
         for (const claimedPartner of selectedPartners) {
           await syncPartnerOperationalState(claimedPartner._id);
         }

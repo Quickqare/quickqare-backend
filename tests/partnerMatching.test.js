@@ -87,6 +87,61 @@ describe("single-partner jobs need a full skill match", () => {
   });
 });
 
+describe("every service in the cart needs a partner who does it", () => {
+  const { prepareSlotReservation } = require("../services/slotCapacity.service");
+
+  async function acAndDetan() {
+    const ac = await Category.create({ name: "AC", slug: "ac", categoryType: "AC" });
+    const salon = await Category.create({ name: "Salon for Women", slug: "salon-for-women" });
+    const cleaning = await Service.create({ name: "Split AC cleaning", price: 499, category: ac._id, duration: 60 });
+    const detan = await Service.create({ name: "Face detan", price: 299, category: salon._id, duration: 30 });
+    return { cleaning, detan };
+  }
+
+  async function planFor(booking) {
+    const ranked = await findEligiblePartnersForBooking(booking, [PINCODE], { requireOnline: false });
+    return planTeamAssignment(ranked, await computeTeamPackForBooking(booking));
+  }
+
+  test("AC + detan with only an AC partner cannot be planned or reserved", async () => {
+    const { cleaning, detan } = await acAndDetan();
+    await makePartner({ services: offers(cleaning) });
+    const booking = bookingFor(cleaning, detan);
+
+    expect(await planFor(booking)).toBeNull();
+    await expect(prepareSlotReservation(booking)).rejects.toMatchObject({ statusCode: 409 });
+    // AC on its own is still bookable.
+    await expect(prepareSlotReservation(bookingFor(cleaning))).resolves.toBeTruthy();
+  });
+
+  test("a partner who does both gets the job, even if an AC-only partner ranks higher", async () => {
+    const { cleaning, detan } = await acAndDetan();
+    await makePartner({ services: offers(cleaning) });
+    const both = await makePartner({ services: offers(cleaning, detan) });
+    const booking = bookingFor(cleaning, detan);
+
+    const plan = await planFor(booking);
+    expect(plan.map((p) => String(p.entry.partner._id))).toEqual([String(both._id)]);
+    await expect(prepareSlotReservation(booking)).resolves.toBeTruthy();
+  });
+
+  test("a team may split the cart between partners who cover it together", async () => {
+    const ac = await Category.create({ name: "AC", slug: "ac", categoryType: "AC" });
+    const cleaning = await Service.create({ name: "Split AC cleaning", price: 499, category: ac._id, duration: 180 });
+    const install = await Service.create({ name: "AC installation", price: 1499, category: ac._id, duration: 180 });
+    await makePartner({ services: offers(cleaning) });
+    await makePartner({ services: offers(cleaning) });
+    const booking = bookingFor(cleaning, install);
+    expect((await computeTeamPackForBooking(booking)).requiredCount).toBe(2);
+    expect(await planFor(booking)).toBeNull(); // nobody installs
+
+    const installer = await makePartner({ services: offers(install) });
+    const plan = await planFor(booking);
+    expect(plan).toHaveLength(2);
+    expect(plan.map((p) => String(p.entry.partner._id))).toContain(String(installer._id));
+  });
+});
+
 describe("Category.partnerGender", () => {
   test("a women-only category matches only partners registered as FEMALE", async () => {
     const salon = await Category.create({

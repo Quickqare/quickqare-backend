@@ -1,4 +1,5 @@
 const User = require("../models/User");
+const Booking = require("../models/Booking");
 const jwt = require("jsonwebtoken");
 const {
   sendOtp: sendMsg91Otp,
@@ -77,6 +78,19 @@ exports.sendOtp = async (req, res) => {
   }
 };
 
+// The app creates the account as soon as the OTP is verified and only then asks
+// for the name and referral code, so the code arrives on a SECOND request, for
+// an account that is no longer "new". It still counts while the sign-up is
+// fresh: not yet referred, under a day old and never booked.
+const REFERRAL_GRACE_MS = 24 * 60 * 60 * 1000;
+
+async function canStillBeReferred(user, isNewUser) {
+  if (isNewUser) return true;
+  if (user.referredBy) return false;
+  if (!user.createdAt || Date.now() - user.createdAt.getTime() > REFERRAL_GRACE_MS) return false;
+  return !(await Booking.exists({ user: user._id }));
+}
+
 // VERIFY OTP
 exports.verifyOtp = async (req, res) => {
   try {
@@ -124,7 +138,7 @@ exports.verifyOtp = async (req, res) => {
     }
 
     // Handle referral code for new users
-    if (isNewUser && referralCode) {
+    if (referralCode && (await canStillBeReferred(user, isNewUser))) {
       try {
         const referrer = await validateReferralCode(referralCode, user._id);
         if (referrer) {
@@ -276,7 +290,7 @@ exports.exchangeMsg91AccessToken = async (req, res) => {
     }
 
     // Handle referral code for new users
-    if (isNewUser && referralCode) {
+    if (referralCode && (await canStillBeReferred(user, isNewUser))) {
       try {
         const referrer = await validateReferralCode(referralCode, user._id);
         if (referrer) {

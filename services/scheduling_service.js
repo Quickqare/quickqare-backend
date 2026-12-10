@@ -781,7 +781,12 @@ async function buildRequestContext({
 
   // Single packing model shared by team sizing, slot feasibility and the
   // elapsed-duration calculator.
-  const teamPack = packTeamTasks(requestServices, serviceMap, { isAC, isMehendi, isSalon });
+  // requiredServiceIds: planTeamAssignment refuses a team that leaves any of
+  // the cart's services with nobody who does it.
+  const teamPack = {
+    ...packTeamTasks(requestServices, serviceMap, { isAC, isMehendi, isSalon }),
+    requiredServiceIds: requestedServiceIds,
+  };
 
   return {
     requestServices,
@@ -1270,8 +1275,9 @@ function getPartnerSkillMatchLevel(partner, requestContext) {
     ).length;
     if (matchingCount === requestedServiceIds.length) return 3;
     // A partial match only helps on a team job (AC / mehendi), where the
-    // partner takes some of the bins. Every other job goes to ONE partner who
-    // does every line, so they must list every service — otherwise a
+    // partner takes some of the bins and teammates cover the rest
+    // (planTeamAssignment enforces that). Every other job goes to ONE partner
+    // who does every line, so they must list every service — otherwise a
     // waxing-only beautician could win a waxing + facial + pedicure cart.
     if (matchingCount > 0 && (isAC || isMehendi)) return 2.5;
     return 0; // Defined skills but no (full) match — hard block
@@ -1544,20 +1550,38 @@ function partnerFitsBin(entry, bin) {
   return true;
 }
 
+// coveredServiceIds is null for legacy partners with no service list — they
+// were already matched on the cart's whole category.
+function partnerCoversService(entry, serviceId) {
+  return !entry.coveredServiceIds || entry.coveredServiceIds.has(serviceId);
+}
+
+/** True when every service in the cart has someone on the team who does it. */
+function teamCoversCart(entries, requiredServiceIds = []) {
+  return requiredServiceIds.every((id) =>
+    entries.some((entry) => partnerCoversService(entry, id))
+  );
+}
+
 /**
  * Greedy fill, most-restrictive bins first (bridal, then higher tier, then
- * larger share), best-ranked capable partner each. Returns an ordered plan
+ * larger share). Each bin takes the capable partner who adds the most
+ * not-yet-covered services, best-ranked on a tie. Returns an ordered plan
  * [{ entry, bin }] — index 0 is the team lead (bridal artist / lead tech) —
- * or null when the pool can't fill every bin. An empty-bins pack (plumbing,
- * …) plans a single partner for the whole job.
+ * or null when the pool can't fill every bin, or the team would leave a
+ * service in the cart with nobody who does it (AC + detan with only an AC
+ * partner). An empty-bins pack (plumbing, …) plans a single partner for the
+ * whole job.
  */
 function planTeamAssignment(rankedPartners, teamPack) {
   const ranked = Array.isArray(rankedPartners) ? rankedPartners : [];
   const bins = Array.isArray(teamPack?.bins) ? teamPack.bins : [];
+  const required = teamPack?.requiredServiceIds || [];
 
   if (!bins.length) {
-    return ranked.length
-      ? [{ entry: ranked[0], bin: { minutes: 0, tier: 1, kind: "GUEST" } }]
+    const solo = ranked.find((entry) => teamCoversCart([entry], required));
+    return solo
+      ? [{ entry: solo, bin: { minutes: 0, tier: 1, kind: "GUEST" } }]
       : null;
   }
 
@@ -1570,17 +1594,27 @@ function planTeamAssignment(rankedPartners, teamPack) {
   });
 
   const used = new Set();
+  const uncovered = new Set(required);
   const plan = [];
   for (const bin of slots) {
-    const match = ranked.find(
-      (entry) =>
-        !used.has(String(entry.partner?._id)) && partnerFitsBin(entry, bin)
-    );
+    let match = null;
+    let bestGain = -1;
+    for (const entry of ranked) {
+      if (used.has(String(entry.partner?._id)) || !partnerFitsBin(entry, bin)) continue;
+      const gain = [...uncovered].filter((id) => partnerCoversService(entry, id)).length;
+      if (gain > bestGain) {
+        match = entry;
+        bestGain = gain;
+      }
+    }
     if (!match) return null;
     used.add(String(match.partner._id));
+    for (const id of uncovered) {
+      if (partnerCoversService(match, id)) uncovered.delete(id);
+    }
     plan.push({ entry: match, bin });
   }
-  return plan;
+  return uncovered.size ? null : plan;
 }
 
 /*
@@ -1599,9 +1633,11 @@ ELIGIBLE PARTNER FINDER
  *   already resolved (and territorially gated) the hubs for this search, so the
  *   per-call category + hub resolution here is skipped. Callers that pass this
  *   own the home-hub pause gate.
+ * @param {boolean} [opts.anyArea=false] - skip every zone / hub / pincode limit.
+ *   Only for an admin choosing a partner by hand; all other rules still apply.
  */
 async function findEligiblePartnersForBooking(booking, pincodes = [], opts = {}) {
-  const { requireOnline = true, useH3 = false, precomputedHubIds = null } = opts;
+  const { requireOnline = true, useH3 = false, precomputedHubIds = null, anyArea = false } = opts;
   const requestContext = await buildRequestContext({ booking });
   if (
     !requestContext.requestedServiceIds.length &&
@@ -1620,7 +1656,9 @@ async function findEligiblePartnersForBooking(booking, pincodes = [], opts = {})
   // Hub path (useH3): validate against Hub; pincode path: validate against Zone.
   let noZoneFallback = false;
   let hubIds = null; // resolved hub _ids when on the Hub path
-  if (useH3 && booking?.h3Cell && Array.isArray(precomputedHubIds)) {
+  if (anyArea) {
+    // No area to validate.
+  } else if (useH3 && booking?.h3Cell && Array.isArray(precomputedHubIds)) {
     // Caller already resolved + gated the hubs for this search (assignment
     // stage loop, slot listing, capacity scope) — don't re-query per call.
     hubIds = precomputedHubIds;
@@ -1699,7 +1737,9 @@ async function findEligiblePartnersForBooking(booking, pincodes = [], opts = {})
   };
 
   // ── Territorial filter ─────────────────────────────────────────────────────
-  if (useH3) {
+  if (anyArea) {
+    // Partners from everywhere; distance still ranks them.
+  } else if (useH3) {
     // Hub path: match partners assigned to any hub covering the stage's cells.
     query.assignedHubId = { $in: hubIds || [] };
   } else {
@@ -1888,11 +1928,13 @@ async function findEligiblePartnersForBooking(booking, pincodes = [], opts = {})
 
       // Which bins this partner may staff — consumed by planTeamAssignment.
       const capabilities = getPartnerTeamCapabilities(partner, requestContext);
+      const listedServiceIds = collectPartnerServiceIds(partner);
 
       return {
         partner,
         canBridal: capabilities.canBridal,
         canGuest: capabilities.canGuest,
+        coveredServiceIds: listedServiceIds.size ? listedServiceIds : null,
         score: Math.round((scoreBreakdown.score + repeatBonus) * 100) / 100,
         repeatBonus,
         weightProfile: getScoreWeightProfile(requestContext),
@@ -2280,6 +2322,7 @@ module.exports = {
   packTeamTasks,
   computeTeamPackForBooking,
   planTeamAssignment,
+  teamCoversCart,
   partnerFitsBin,
   calculateDurationForServices,
   calculateDurationMinutesFromRequest,

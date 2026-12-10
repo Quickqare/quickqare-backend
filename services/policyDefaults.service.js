@@ -88,34 +88,29 @@ This policy applies to customers, service partners, and QuickQare staff, and may
     content: `Cancellation and refund rules for QuickQare:
 
 1. Booking not yet paid:
-   - If the booking is not completed in payment time, the slot lock expires automatically and the booking is released.
+   - If payment is not completed in time, the slot is released automatically.
 
-2. Customer cancellation before service:
-   - More than 24 hours before service: usually eligible for a full refund.
-   - 4 to 24 hours before service: partial refund may apply.
-   - 1 to 4 hours before service: smaller partial refund may apply.
-   - Less than 1 hour before service or after partner arrival: refund may be limited or not available depending on service progress.
+2. If you cancel before your service:
+   - Each booking shows its free cancellation deadline and refund amounts before you pay.
+   - Usually, cancelling more than 24 hours before your slot gives a full refund. Closer to your slot, you get part of the amount back.
+   - Some services also allow free cancellation for a short time after booking. This may end sooner once your professional has set off, and may not be offered if you have used it often.
+   - There is no refund once our professional has arrived.
 
-3. Celebration (cake) orders — baked to order:
-   These follow a stricter, delivery-anchored timeline instead of the general rule above, because a customized cake (flavour, size, name, or photo) is baked specifically for you and cannot be resold or reused once preparation starts.
-   - More than 48 hours before delivery: full refund.
-   - 24 to 48 hours before delivery: 50% refund.
-   - Less than 24 hours before delivery: no refund (baking has begun or the baker's slot cannot be refilled).
-   - Grace period: if the order was placed less than 16 hours before delivery, it can be cancelled within 2 hours of booking for a full refund.
+3. If we can't make your slot:
+   - If we ask you to reschedule and you choose to cancel instead, you get a full refund.
+   - If we can't find a professional for your booking and you cancel, you get a full refund.
 
 4. Service already started:
-   - Once the partner has started work, refunds are generally not allowed unless support approves an exception.
+   - Once the professional has started work, refunds are generally not allowed unless support approves an exception.
 
 5. No-show or incorrect address:
-   - If the customer is unavailable or the address is incorrect, refund eligibility may be reduced.
+   - If you are unavailable or the address is incorrect, your refund may be reduced.
 
 6. Failed service or complaint:
    - If the service was not delivered properly, QuickQare support may offer a refund, re-service, or another resolution.
 
 7. Refund timing:
-   - Approved refunds may take 5 to 7 business days to reflect in the original payment method.
-
-All refunds are reviewed based on booking status, service progress, and support validation.`,
+   - Refunds reach your original payment method in 5 to 7 business days.`,
   },
 };
 

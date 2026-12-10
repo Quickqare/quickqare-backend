@@ -33,6 +33,8 @@ const PERMISSIONS = Object.freeze({
   // bodies, plus sign-in attempts and IPs. SuperAdmin only. (audit.read is the
   // GST report — a different "audit".)
   ACTIVITY_READ: "activity.read",
+  // SuperAdmin only: adding customer credits is giving away money.
+  WALLET_ADJUST: "wallet.adjust",
 });
 
 const ROLE_PERMISSIONS = Object.freeze({

@@ -5,7 +5,8 @@ const mongoose = require("mongoose");
 const Category = require("../models/Category");
 const SubCategory = require("../models/SubCategory");
 const { creditWallet, debitWallet } = require("./partnerWallet.controller");
-const { getAvailableSlots } = require("../services/slotAvailability_service");
+const { getAvailableSlots, explainNoSlots } = require("../services/slotAvailability_service");
+const { spendCredits, restorePendingForUser } = require("../services/userWallet.service");
 const { assignBooking, reassignBooking } = require("../services/assignmentEngine");
 const { deriveH3Cell } = require("../utils/h3");
 const { getSensitiveFileUrl } = require("../utils/sensitiveFileUrl");
@@ -143,6 +144,43 @@ const activeUnpaidFilter = (userId) => ({
   lockedUntil: { $gt: new Date() },
 });
 
+/* =======================
+   A RETRIED CHECKOUT REPLACES THE ABANDONED ONE
+   A customer who closes the payment window (or whose app is killed there) and
+   books the same slot again used to be blocked by their own unpaid booking: it
+   still held the slot, still counted as a use of their coupon, and counted
+   toward the unpaid limit. The new checkout cancels it first. If the old payment
+   still goes through afterwards, it is refunded like any payment on a cancelled
+   booking (services/paymentCapture.service).
+======================= */
+async function releaseAbandonedCheckouts(userId, scheduledStartAt) {
+  if (Number.isNaN(scheduledStartAt?.getTime?.())) return;
+  const earlier = await Booking.find({
+    ...activeUnpaidFilter(userId),
+    "payment.status": { $ne: "PAID" },
+    scheduledStartAt,
+  })
+    .select("_id")
+    .lean();
+
+  for (const { _id } of earlier) {
+    const cancelled = await Booking.updateOne(
+      { _id, status: "PENDING_PAYMENT", "payment.status": { $ne: "PAID" } },
+      {
+        $set: {
+          status: "CANCELLED",
+          cancelledBy: "system",
+          cancelledAt: new Date(),
+          cancelReason: "Replaced by a new checkout",
+        },
+      }
+    );
+    if (cancelled.modifiedCount) {
+      await releaseSlotCapacityByBookingId(_id, { releaseReason: "replaced_by_new_checkout" });
+    }
+  }
+}
+
 async function assertUnpaidLimitInTransaction(userId, session) {
   const User = require("../models/User");
   await User.updateOne({ _id: userId }, { $inc: { checkoutSeq: 1 } }, { session });
@@ -191,6 +229,13 @@ exports.createBooking = async (req, res) => {
           ? "Service temporarily unavailable. Please try again later."
           : "New bookings are temporarily disabled. Please try again later.",
       });
+    }
+
+    if (req.body?.scheduledDate && req.body?.scheduledTime) {
+      await releaseAbandonedCheckouts(
+        req.user._id,
+        buildDateTime(req.body.scheduledDate, req.body.scheduledTime)
+      );
     }
 
     // Cap how many unpaid, slot-holding bookings one account may have open at
@@ -854,6 +899,11 @@ exports.createBooking = async (req, res) => {
     // guarded $inc per slot window, SlotLock insert, Booking update. Keeping it
     // this small shrinks the write-conflict window when many customers race
     // for the same slot.
+    // QuickQare credits, only when the customer asked to use them. Credits held
+    // by an earlier cancelled booking come back first.
+    const useCredits = req.body?.useCredits === true;
+    if (useCredits) await restorePendingForUser(req.user._id);
+
     const session = await mongoose.startSession();
     let booking = null;
 
@@ -861,7 +911,27 @@ exports.createBooking = async (req, res) => {
       await session.withTransaction(async () => {
         await assertUnpaidLimitInTransaction(req.user._id, session);
 
-        const [createdBooking] = await Booking.create([bookingPayload], { session });
+        const bookingId = new mongoose.Types.ObjectId();
+        const walletAmount = useCredits
+          ? await spendCredits({
+              userId: req.user._id,
+              billTotal: pricing.totalAmount,
+              bookingId,
+              session,
+            })
+          : 0;
+
+        const [createdBooking] = await Booking.create(
+          [
+            {
+              ...bookingPayload,
+              _id: bookingId,
+              walletAmount,
+              totalAmount: Math.round((pricing.totalAmount - walletAmount) * 100) / 100,
+            },
+          ],
+          { session }
+        );
         booking = createdBooking;
 
         const reservation = await commitSlotReservation(booking, preparedReservation, { session });
@@ -929,7 +999,7 @@ exports.getAvailableSlots = async (req, res) => {
       });
     }
 
-    const slots = await getAvailableSlots(date, serviceId, serviceCategory, {
+    const options = {
       services,
       pincode,
       location:
@@ -939,12 +1009,14 @@ exports.getAvailableSlots = async (req, res) => {
               coordinates: [longitude, latitude],
             }
           : null,
-    });
+    };
+    const slots = await getAvailableSlots(date, serviceId, serviceCategory, options);
 
     res.json({
       success: true,
       date,
       slots,
+      ...(slots.length ? {} : await explainNoSlots(date, options)),
     });
   } catch (error) {
     console.error("getAvailableSlots error:", error);
@@ -2528,11 +2600,11 @@ exports.cancelBookingByUser = async (req, res) => {
         // despite being at the door. The customer apps' "Cancel (No Refund)" prompt
         // promises exactly this, so enforce it by status, not by hoursToService.
         refund = { percent: 0, amount: 0 };
-      } else if (booking.status === "NEEDS_RESCHEDULING") {
-        // A reschedule is the company's fault — the partner couldn't complete the
-        // booking at the scheduled time. If the customer chooses to cancel instead
-        // of rescheduling, they get a FULL refund with no late-cancellation penalty,
-        // even though the original slot time has already passed (hoursToService < 0).
+      } else if (["NEEDS_RESCHEDULING", "NO_PARTNER_AVAILABLE"].includes(booking.status)) {
+        // Our failure, not theirs: the partner couldn't make the scheduled time,
+        // or we never found one. Cancelling gets a FULL refund with no
+        // late-cancellation penalty, even if the slot time has already passed
+        // (hoursToService < 0).
         refund = { percent: 100, amount: Number(booking.totalAmount || 0) };
       } else if (isFreeCancelActive(booking)) {
         // Free-cancel window (fixed at creation; closes early once the

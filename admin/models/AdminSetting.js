@@ -68,6 +68,16 @@ const adminSettingSchema = new mongoose.Schema(
     },
 
     /* =============================================
+       CUSTOMER CREDITS (wallet)
+       Credits are earned, never bought or withdrawn.
+    ============================================= */
+    wallet: {
+      enabled:              { type: Boolean, default: true },
+      maxPercentPerBooking: { type: Number, default: 20, min: 0, max: 90 },
+      expiryDays:           { type: Number, default: 90, min: 0 }, // 0 = never
+    },
+
+    /* =============================================
        MEHENDI HAND-PACKAGE PRICING
        Tiered line totals by number of hands: tierPrices[0] = 1 hand,
        tierPrices[1] = 2 hands, ...; beyond the last tier the total is

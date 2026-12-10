@@ -42,8 +42,30 @@ const userWalletTransactionSchema = new mongoose.Schema(
       enum: [
         "referral_reward",
         "adjustment",
+        "booking_payment",
+        "booking_refund",
+        "expired",
       ],
       required: true,
+    },
+
+    // The booking the credits paid for, or came back from.
+    bookingId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Booking",
+      default: null,
+      index: true,
+    },
+
+    // Credit rows only: how much is still unspent, and when it lapses
+    // (null = never). See services/userWallet.service.js.
+    remaining: { type: Number, default: 0, min: 0 },
+    expiresAt: { type: Date, default: null },
+
+    // Spend rows only: which lots paid, so a cancel can give them back.
+    sources: {
+      type: [{ _id: false, amount: Number, expiresAt: Date }],
+      default: undefined,
     },
 
     /* =====================

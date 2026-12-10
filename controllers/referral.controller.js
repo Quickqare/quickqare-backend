@@ -72,6 +72,13 @@ exports.getReferralStats = async (req, res) => {
   }
 };
 
+// A referrer may recognise their friend by the last four digits; the full
+// number isn't theirs to see.
+const maskPhone = (phone) => {
+  const digits = String(phone || "");
+  return digits ? `••••••${digits.slice(-4)}` : "";
+};
+
 // Get referral history
 exports.getReferralHistory = async (req, res) => {
   try {
@@ -93,7 +100,11 @@ exports.getReferralHistory = async (req, res) => {
 
     res.json({
       success: true,
-      referrals,
+      referrals: referrals.map((referral) => {
+        const row = referral.toObject();
+        if (row.referredId) row.referredId.phone = maskPhone(row.referredId.phone);
+        return row;
+      }),
       total,
       page,
       pages: Math.ceil(total / limit),

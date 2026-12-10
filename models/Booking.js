@@ -311,6 +311,11 @@ const bookingSchema = new mongoose.Schema(
       trim: true,
     },
 
+    // QuickQare credits used. totalAmount is what's left to pay in money.
+    walletAmount: { type: Number, default: 0, min: 0 },
+    walletRestoredAt: { type: Date, default: null },
+    walletRestoredAmount: { type: Number, default: 0, min: 0 },
+
     /* ======================
        PAYMENT
     ====================== */

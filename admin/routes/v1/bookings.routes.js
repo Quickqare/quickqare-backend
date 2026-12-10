@@ -77,6 +77,15 @@ async function partnerGenderBlockReason(booking, partner) {
   return null;
 }
 
+// A day the partner blocked off in their app. Not a hard refusal — the admin may
+// have spoken to them — so the request can send assignAnyway: true.
+function partnerDayOffReason(booking, partner) {
+  const { normalizeDateKey } = require("../../../services/scheduling_service");
+  const day = normalizeDateKey(booking.scheduledDate);
+  const isOff = (partner.unavailableDates || []).some((d) => normalizeDateKey(d) === day);
+  return isOff ? `${partner.name || "This partner"} has marked ${day} as a day off` : null;
+}
+
 // Notify a partner that a job has been (re)assigned to them. Emits the exact
 // socket events the partner app listens for (jobAssigned / job_assigned — see
 // mobile/src/services/socket.ts), with a full job payload, plus a push for
@@ -153,6 +162,41 @@ async function notifyPartnerOfAssignment(booking, partner) {
   }
 }
 
+// Bookings waiting on a person: paid for, but the system found no partner. They
+// stay until someone assigns one or cancels, or the 48-hour auto-refund runs.
+// Feeds the bell in the admin panel's top bar. Declared before "/:id".
+router.get("/alerts", async (req, res) => {
+  try {
+    const where = { status: "NO_PARTNER_AVAILABLE" };
+    const [rows, count] = await Promise.all([
+      Booking.find(where)
+        .select("user primaryService services scheduledDate scheduledTime scheduledStartAt totalAmount")
+        .populate("user", "name phone")
+        .populate("primaryService", "name")
+        .sort({ scheduledStartAt: 1 })
+        .limit(20)
+        .lean(),
+      Booking.countDocuments(where),
+    ]);
+
+    const bookings = rows.map((b) => ({
+      id: String(b._id),
+      customer: b.user?.name || b.user?.phone || "Customer",
+      service: b.primaryService?.name || b.services?.[0]?.name || "Service",
+      scheduledDate: b.scheduledDate,
+      scheduledTime: b.scheduledTime,
+      scheduledStartAt: b.scheduledStartAt || null,
+      totalAmount: b.totalAmount,
+    }));
+
+    return success(res, { count, bookings }, { requestId: req.requestId });
+  } catch (error) {
+    return fail(res, 500, "BOOKING_ALERTS_FAILED", "Unable to fetch alerts", error.message, {
+      requestId: req.requestId,
+    });
+  }
+});
+
 router.get("/", async (req, res) => {
   try {
     const status = String(asSingleString(req.query.status) || "").toUpperCase();
@@ -207,6 +251,93 @@ router.get("/", async (req, res) => {
     return success(res, rows, { requestId: req.requestId, pagination: { page, pageSize, total } });
   } catch (error) {
     return fail(res, 500, "BOOKINGS_LIST_FAILED", "Unable to fetch bookings", error.message, {
+      requestId: req.requestId,
+    });
+  }
+});
+
+// The partners the automatic search would reach for this booking itself.
+async function partnersInArea(booking) {
+  const { findEligiblePartnersForBooking } = require("../../../services/scheduling_service");
+  const { resolveZoneForPincode, getZoneCoveragePincodes } = require("../../../services/zone.service");
+  const { getUseH3Flag } = require("../../../services/useH3Flag.service");
+
+  if ((await getUseH3Flag()) && booking.h3Cell) {
+    return findEligiblePartnersForBooking(booking, [], { requireOnline: false, useH3: true });
+  }
+  const zone = await resolveZoneForPincode(booking.pincode);
+  const pincodes = [booking.pincode, ...(zone ? getZoneCoveragePincodes(zone) : [])];
+  return findEligiblePartnersForBooking(booking, pincodes, { requireOnline: false });
+}
+
+// Who an admin can hand this booking to: partners who do every service in it and
+// are free at that time. Same rules as automatic assignment (days off, clashing
+// jobs, skill level, gender rule, suspensions) but from any area — reaching
+// further than the system does is what assigning by hand is for.
+router.get("/:id/free-partners", async (req, res) => {
+  try {
+    const bookingId = asSingleString(req.params.id);
+    if (!bookingId || !mongoose.Types.ObjectId.isValid(bookingId)) {
+      return fail(res, 400, "INVALID_ID", "Invalid booking id", null, { requestId: req.requestId });
+    }
+    const booking = await Booking.findById(bookingId).lean();
+    if (!booking) {
+      return fail(res, 404, "NOT_FOUND", "Booking not found", null, { requestId: req.requestId });
+    }
+    if (!ASSIGNABLE_STATES.includes(booking.status)) {
+      return success(res, { assignable: false, teamSize: 1, partners: [] }, { requestId: req.requestId });
+    }
+
+    const {
+      findEligiblePartnersForBooking,
+      computeTeamPackForBooking,
+      teamCoversCart,
+      partnerFitsBin,
+    } = require("../../../services/scheduling_service");
+    const [anywhere, inArea, teamPack] = await Promise.all([
+      findEligiblePartnersForBooking(booking, [], { requireOnline: false, anyArea: true }),
+      partnersInArea(booking),
+      computeTeamPackForBooking(booking),
+    ]);
+    const nearby = new Set(inArea.map((entry) => String(entry.partner._id)));
+    const alreadyOnIt = new Set(
+      [booking.partner, ...(booking.additionalPartners || [])].filter(Boolean).map(String)
+    );
+
+    const partners = anywhere
+      .filter(
+        (entry) =>
+          !alreadyOnIt.has(String(entry.partner._id)) &&
+          // A manual assignment sends ONE partner, so they must cover it all.
+          teamCoversCart([entry], teamPack.requiredServiceIds) &&
+          (teamPack.bins || []).every((bin) => partnerFitsBin(entry, bin)) &&
+          // /assign refuses a partner at their job limit.
+          !(entry.partner.activeJobs >= entry.partner.maxJobsLimit)
+      )
+      .map((entry) => ({
+        id: String(entry.partner._id),
+        name: entry.partner.name || "",
+        phone: entry.partner.phone || "",
+        rating: entry.partner.rating ?? null,
+        inArea: nearby.has(String(entry.partner._id)),
+        distanceKm: Number.isFinite(entry.distanceMeters)
+          ? Math.round(entry.distanceMeters / 100) / 10
+          : null,
+      }))
+      // Own area first, then nearest; unknown distance last.
+      .sort(
+        (a, b) =>
+          Number(b.inArea) - Number(a.inArea) ||
+          (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER)
+      );
+
+    return success(
+      res,
+      { assignable: true, teamSize: teamPack.requiredCount || 1, partners },
+      { requestId: req.requestId }
+    );
+  } catch (error) {
+    return fail(res, 500, "FREE_PARTNERS_FAILED", "Unable to find free partners", error.message, {
       requestId: req.requestId,
     });
   }
@@ -313,6 +444,11 @@ router.post("/:id/assign", audit("admin.bookings.assign"), async (req, res) => {
     const genderBlock = await partnerGenderBlockReason(booking, partner);
     if (genderBlock) {
       return fail(res, 400, "PARTNER_GENDER_MISMATCH", genderBlock, null, { requestId: req.requestId });
+    }
+
+    const dayOff = req.body.assignAnyway === true ? null : partnerDayOffReason(booking, partner);
+    if (dayOff) {
+      return fail(res, 409, "PARTNER_DAY_OFF", dayOff, null, { requestId: req.requestId });
     }
 
     const previousPartnerId = booking.partner;
@@ -462,6 +598,11 @@ router.post("/:id/reassign", audit("admin.bookings.reassign"), async (req, res) 
     const genderBlock = await partnerGenderBlockReason(booking, newPartner);
     if (genderBlock) {
       return fail(res, 400, "PARTNER_GENDER_MISMATCH", genderBlock, null, { requestId: req.requestId });
+    }
+
+    const dayOff = req.body.assignAnyway === true ? null : partnerDayOffReason(booking, newPartner);
+    if (dayOff) {
+      return fail(res, 409, "PARTNER_DAY_OFF", dayOff, null, { requestId: req.requestId });
     }
 
     const oldPartnerId = booking.partner;

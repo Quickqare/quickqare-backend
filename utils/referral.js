@@ -2,8 +2,7 @@ const crypto = require("crypto");
 const User = require("../models/User");
 const Referral = require("../models/Referral");
 const ReferralSettings = require("../models/ReferralSettings");
-const UserWallet = require("../models/UserWallet");
-const UserWalletTransaction = require("../models/UserWalletTransaction");
+const { addCredit, getWalletSettings } = require("../services/userWallet.service");
 const Coupon = require("../models/coupon");
 
 const REFERRAL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -96,7 +95,9 @@ exports.processReferralReward = async (userId, bookingId) => {
 
     // Check min order amount
     const booking = await require("../models/Booking").findById(bookingId);
-    if (!booking || booking.totalAmount < settings.minOrderAmount) return;
+    // The order's value, including any part paid with credits.
+    const orderValue = Number(booking?.totalAmount || 0) + Number(booking?.walletAmount || 0);
+    if (!booking || orderValue < settings.minOrderAmount) return;
 
     // Create coupon for new user
     const couponCode = `REF${Date.now()}${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
@@ -124,24 +125,13 @@ exports.processReferralReward = async (userId, bookingId) => {
     });
 
     // Credit referrer's wallet
-    let userWallet = await UserWallet.findOne({ userId: referral.referrerId });
-    if (!userWallet) {
-      userWallet = await UserWallet.create({ userId: referral.referrerId });
-    }
-
-    userWallet.balance += settings.referrerRewardAmount;
-    userWallet.totalEarnings += settings.referrerRewardAmount;
-    userWallet.lastUpdated = new Date();
-    await userWallet.save();
-
-    // Create transaction record
-    await UserWalletTransaction.create({
-      userId: referral.referrerId,
+    const { expiryDays } = await getWalletSettings();
+    await addCredit({
+      userId: referral.referrerId._id,
       amount: settings.referrerRewardAmount,
-      type: "credit",
       reason: "referral_reward",
       referralId: referral._id,
-      description: `Referral reward for user ${userId}`,
+      expiresAt: expiryDays ? new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000) : null,
     });
 
     // Update referral
