@@ -47,7 +47,6 @@ exports.emitBookingUpdate = (booking) => {
   safeEmit(room, EVENTS.BOOKING_UPDATE, {
     bookingId: booking._id?.toString(),
     status: booking.status,
-    partnerId: booking.partner || null,
     updatedAt: new Date(),
   });
 };

@@ -39,6 +39,6 @@ router.delete("/fcm-token", userAuth, removeFcmToken);
  * Delete account (soft delete — anonymise PII, cancel active bookings)
  * DELETE /api/user/me
  */
-router.delete("/me", userAuth, deleteAccount);
+router.delete("/me", userAuth, require("../utils/customerPrivacy").recentLogin, deleteAccount);
 
 module.exports = router;

@@ -55,6 +55,7 @@ function disconnectSocketsUsingToken(token) {
   let closed = 0;
   for (const socket of io.of("/").sockets.values()) {
     if (socket.authToken === token) {
+      if (socket.verifiedPartnerId) socket.emit("session_ended", { reason: "signed_out" });
       socket.disconnect(true);
       closed += 1;
     }

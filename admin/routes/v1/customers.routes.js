@@ -10,7 +10,7 @@ const { asSingleString, getPagination, escapeRegex } = require("../../utils/comm
 const { success, fail } = require("../../utils/response");
 const { signStartSelfies } = require("../../../utils/sensitiveFileUrl");
 const UserWalletTransaction = require("../../../models/UserWalletTransaction");
-const { getWalletSummary, adjustCredits } = require("../../../services/userWallet.service");
+const { getWalletSummary, adjustCredits, grantCreditsToAllCustomers } = require("../../../services/userWallet.service");
 
 const MAX_CREDIT_PER_ENTRY = 500;
 
@@ -34,8 +34,14 @@ router.get("/", async (req, res) => {
         }
       : {};
 
+    const status = asSingleString(req.query.status);
+    if (status === "ACTIVE") where.status = { $in: ["ACTIVE", null] };
+    else if (status === "BLOCKED") where.status = status;
+    else if (status) return fail(res, 400, "VALIDATION_ERROR", "Invalid customer status");
+    if (status) where.isDeleted = { $ne: true };
+    const direction = req.query.sort === "oldest" ? 1 : -1;
     const [customers, total] = await Promise.all([
-      User.find(where).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      User.find(where).sort({ createdAt: direction, _id: direction }).skip(skip).limit(limit).lean(),
       User.countDocuments(where),
     ]);
 
@@ -54,6 +60,7 @@ router.get("/", async (req, res) => {
         phone: customer.phone,
         email: customer.email,
         status: customer.status || "ACTIVE",
+        isDeleted: Boolean(customer.isDeleted),
         totalBookings: spend?.totalBookings || 0,
         totalSpent: spend?.totalSpent || 0,
         createdAt: customer.createdAt,
@@ -75,17 +82,21 @@ router.get("/:id", async (req, res) => {
       return fail(res, 400, "INVALID_ID", "Invalid customer id", null, { requestId: req.requestId });
     }
 
-    const [customer, bookings] = await Promise.all([
-      User.findById(customerId).lean(),
-      Booking.find({ user: customerId }).sort({ createdAt: -1 }).limit(50).lean(),
-    ]);
+    const profile = User.findById(customerId);
+    const visits = Booking.find({ user: customerId }).sort({ createdAt: -1, _id: -1 }).limit(50);
+    const summary = req.query.view === "summary";
+    if (summary) {
+      profile.select("name phone email status isDeleted createdAt");
+      visits.select("bookingNumber scheduledDate services.name status totalAmount");
+    }
+    const [customer, bookings] = await Promise.all([profile.lean(), visits.lean()]);
 
     if (!customer) {
       return fail(res, 404, "NOT_FOUND", "Customer not found", null, { requestId: req.requestId });
     }
 
     // Job-spot selfies are private uploads — signed links only.
-    await signStartSelfies(bookings);
+    if (!summary) await signStartSelfies(bookings);
 
     return success(
       res,
@@ -113,6 +124,35 @@ async function walletView(userId) {
     .lean();
   return { balance, maxPerEntry: MAX_CREDIT_PER_ENTRY, transactions };
 }
+
+// Credits for every active customer at once. `campaignId` (made by the admin
+// screen when the form opens) makes a double click or retry harmless.
+router.post(
+  "/wallet/grant-all",
+  audit("admin.customers.wallet.grantAll"),
+  authorize(PERMISSIONS.WALLET_ADJUST),
+  async (req, res) => {
+    const invalid = (message) =>
+      fail(res, 400, "VALIDATION_ERROR", message, null, { requestId: req.requestId });
+    try {
+      const amount = Number(req.body?.amount);
+      const note = String(req.body?.note || "").trim().slice(0, 200);
+      const campaignId = String(req.body?.campaignId || "").trim().slice(0, 64);
+      if (!Number.isInteger(amount) || amount < 1 || amount > MAX_CREDIT_PER_ENTRY) {
+        return invalid(`Enter a whole amount from ₹1 to ₹${MAX_CREDIT_PER_ENTRY}`);
+      }
+      if (note.length < 3) return invalid("Enter a reason");
+      if (campaignId.length < 8) return invalid("campaignId is required");
+
+      const result = await grantCreditsToAllCustomers({ amount, note, campaignId });
+      return success(res, result, { requestId: req.requestId });
+    } catch (error) {
+      return fail(res, 500, "CUSTOMER_WALLET_FAILED", "Unable to give credits", error.message, {
+        requestId: req.requestId,
+      });
+    }
+  }
+);
 
 router.get("/:id/wallet", authorize(PERMISSIONS.WALLET_ADJUST), async (req, res) => {
   try {

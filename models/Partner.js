@@ -485,6 +485,7 @@ const partnerSchema = new mongoose.Schema(
     /* =====================
        PUSH NOTIFICATIONS
     ===================== */
+    fcmSessionHash: { type: String, select: false },
     fcmToken: {
       type: String,
       default: "",
@@ -533,6 +534,8 @@ partnerSchema.post("save", async function (doc) {
 partnerSchema.add({
   isDeleted: { type: Boolean, default: false, index: true },
   deletedAt: { type: Date, default: null },
+  closureCleanupPending: { type: Boolean, select: false },
+  closureSelfieRef: { type: String, select: false },
   deleteReason: { type: String, default: "" },
 });
 

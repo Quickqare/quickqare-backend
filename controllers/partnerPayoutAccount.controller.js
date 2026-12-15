@@ -29,6 +29,7 @@ const toPartnerView = (account) => {
       ? account.withdrawalsBlockedUntil
       : null;
   return {
+    revision: account.revision ?? 0,
     method: account.method,
     accountHolderName: account.accountHolderName || "",
     bankName: account.method === "BANK" ? account.bankName || "" : "",
@@ -104,6 +105,7 @@ const parseSubmission = (body = {}) => {
    GET MY PAYOUT ACCOUNT
    GET /api/partner/payout-account
 ===================================================== */
+exports.parseSubmission = parseSubmission;
 exports.getPayoutAccount = async (req, res) => {
   try {
     const account = await PartnerPayoutAccount.findOne({ partnerId: req.partner._id }).lean();
@@ -129,8 +131,12 @@ exports.savePayoutAccount = async (req, res) => {
 
     const now = new Date();
     const existing = await PartnerPayoutAccount.findOne({ partnerId })
-      .select("status withdrawalsBlockedUntil")
+      .select("status withdrawalsBlockedUntil revision")
       .lean();
+
+    if (req.confirmedRevision !== undefined && req.confirmedRevision !== (existing?.revision ?? 0)) {
+      return res.status(409).json({ message: "Payout account changed. Refresh and confirm again." });
+    }
 
     // Never shorten a hold that's still running (otherwise replacing the
     // account a second time would clear the first change's hold).
@@ -143,7 +149,8 @@ exports.savePayoutAccount = async (req, res) => {
     }
 
     const account = await PartnerPayoutAccount.findOneAndUpdate(
-      { partnerId },
+      existing ? { partnerId, revision: existing.revision ?? null, status: existing.status }
+        : { partnerId, _id: { $exists: false } },
       {
         $set: {
           ...fields,
@@ -156,8 +163,10 @@ exports.savePayoutAccount = async (req, res) => {
         },
         $inc: { revision: 1 },
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: !existing, new: true, setDefaultsOnInsert: true }
     ).lean();
+
+    if (!account) return res.status(409).json({ message: "Payout account changed. Refresh and confirm again." });
 
     // Security alert on every change: if this wasn't the partner, they hear
     // about it before any money can move.
@@ -175,6 +184,7 @@ exports.savePayoutAccount = async (req, res) => {
       payoutAccount: toPartnerView(account),
     });
   } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ message: "Account changed. Refresh and confirm again." });
     if (error?.code === "FIELD_ENCRYPTION_UNAVAILABLE") {
       // Production without FIELD_ENCRYPTION_KEY: never store bank details in
       // plaintext (utils/fieldCrypto) — refuse until the key is configured.

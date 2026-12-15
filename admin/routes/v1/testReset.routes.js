@@ -62,6 +62,7 @@ router.post("/", audit("admin.test_reset"), async (req, res) => {
     // Collections to wipe — all transactional / user-generated data
     const WIPE_COLLECTIONS = [
       "bookings",
+      "operationsmonitors",
       "partners",
       "users",
       "partnerwallet",         // PartnerWallet

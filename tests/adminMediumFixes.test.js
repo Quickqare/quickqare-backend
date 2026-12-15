@@ -598,3 +598,205 @@ describe("small fixes (16)", () => {
     ]);
   });
 });
+
+describe("Finance and reporting regression checks", () => {
+  const History = require("../admin/models/BookingTimeline");
+
+  test("invalid refund decisions never close the dispute or change any balance", async () => {
+    const { token } = await makeAdmin("SupportAdmin");
+    const booking = await makeBooking();
+    const dispute = await Dispute.create({ bookingId: booking._id, status: "OPEN" });
+    const url = `/disputes/${dispute._id}/resolve`;
+    for (const amount of [undefined, null, "", " ", 0, "0", 0.99, -1, 1.005, "Infinity", "1e5", true, [2]]) {
+      const result = await api("POST", url, token, { resolution: "REFUND", refundAmountInr: amount });
+      expect(result.status).toBe(400);
+    }
+    expect(await Dispute.findById(dispute._id).lean()).toMatchObject({ status: "OPEN", events: [] });
+    expect(await Refund.countDocuments()).toBe(0);
+    expect(await History.countDocuments()).toBe(0);
+    expect((await api("POST", url, token, { resolution: "NO_ACTION" })).status).toBe(200);
+  });
+
+  test("a failed timeline insert rolls back the dispute, booking and refund", async () => {
+    const { token } = await makeAdmin("SupportAdmin");
+    const booking = await makeBooking();
+    const dispute = await Dispute.create({ bookingId: booking._id, status: "OPEN" });
+    const spy = jest.spyOn(History, "create").mockRejectedValueOnce(new Error("test write failure"));
+    try {
+      const res = await api("POST", `/disputes/${dispute._id}/resolve`, token, { resolution: "REFUND", refundAmountInr: 125.5 });
+      expect(res.status).toBe(500);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await Dispute.findById(dispute._id).lean()).toMatchObject({ status: "OPEN", events: [] });
+    expect((await Booking.findById(booking._id)).refundStatus).toBe("NONE");
+    expect(await Refund.countDocuments()).toBe(0);
+  });
+
+  test("duplicate clicks and a retry produce one refund, a new reviewed total permits another", async () => {
+    const { token } = await makeAdmin("FinanceAdmin");
+    const booking = await makeBooking();
+    const submit = (expectedRefundTotalInr) => api("POST", `/bookings/${booking._id}/refund`, token,
+      { amountInr: 125.50, reason: "Late arrival", expectedRefundTotalInr });
+    const pair = await Promise.all([submit(0), submit(0)]);
+    expect(pair.map((res) => res.status).sort()).toEqual([200, 409]);
+    expect((await submit(0)).status).toBe(409);
+    expect((await Booking.findById(booking._id)).refundAmount).toBe(125.5);
+    expect(await Refund.countDocuments()).toBe(1);
+    expect(await History.countDocuments({ eventType: "REFUND_REQUESTED" })).toBe(1);
+    expect((await submit(125.50)).status).toBe(200);
+    expect((await Booking.findById(booking._id)).refundAmount).toBe(251);
+  });
+
+  test("a blank commission, price or referral cannot silently become zero", async () => {
+    const { token } = await makeAdmin();
+    const partner = await Partner.create({ name: "Sample", phone: "9879300012", password: "Secret123", commissionPercent: 18 });
+    const url = `/partners/${partner._id}/commission`;
+    for (const field of [null, "", "  ", false, [], "1.234"]) {
+      expect((await api("PATCH", url, token, { commissionPercent: field })).status).toBe(400);
+      expect((await api("POST", "/catalog", token, { name: "Free sample", priceInr: field })).status).toBe(400);
+      expect((await api("PUT", "/referrals/referral-settings", token, { referrerRewardAmount: field })).status).toBe(400);
+    }
+    expect((await Partner.findById(partner._id)).commissionPercent).toBe(18);
+    expect((await api("PATCH", url, token, { commissionPercent: 0 })).status).toBe(200);
+    expect((await Partner.findById(partner._id)).commissionPercent).toBe(0);
+    const item = await api("POST", "/catalog", token, { name: "Free sample", priceInr: 0 });
+    expect(item.data.priceInr).toBe(0);
+    expect((await api("PATCH", `/catalog/${item.data._id}`, token, { priceInr: "" })).status).toBe(400);
+  });
+
+  test("GST, dashboard, analytics and bookings agree across the Kolkata month boundary", async () => {
+    const { token } = await makeAdmin();
+    const get = async (path, query = "start=2026-12-01&end=2026-12-01") => {
+      const res = await api("GET", `/${path}?${query}`, token);
+      expect(res.status).toBe(200);
+      return res.data;
+    };
+    for (const [day, baseAmount] of [["2026-11-30T19:00Z", 100], ["2026-12-01T12:00Z", 200], ["2026-12-01T19:00Z", 400]]) {
+      const booking = await makeBooking({ baseAmount, totalAmount: baseAmount * 1.18, gstAmount: baseAmount * 0.18,
+        bookingNumber: "QQ2620000" + baseAmount });
+      await Booking.collection.updateOne({ _id: booking._id }, { $set: { createdAt: new Date(day) } });
+    }
+    const gst = await get("reports/gst");
+    expect(gst.summary).toMatchObject({ bookingCount: 2, totalAmount: 354, gstAmount: 54 });
+    expect(gst.rows).toEqual([{ date: "2026-12-01", ...gst.summary }]);
+    expect(await get("dashboard/kpis")).toMatchObject({ totalBookings: 2, totalRevenue: 354 });
+    const query = "start=2026-11-30T18:30:00.000Z&end=2026-12-01T18:29:59.999Z";
+    const _id = { y: 2026, m: 12, d: 1 };
+    expect(await get("dashboard/revenue-trend", query)).toEqual([{ _id, totalRevenue: 354 }]);
+    expect(await get("dashboard/bookings-trend")).toEqual([{ _id, totalBookings: 2 }]);
+    expect(await get("analytics/revenue-overview", query)).toMatchObject({ gmv: 354 });
+    expect(await get("analytics/aov-trend")).toEqual([expect.objectContaining({ _id, aov: 177 })]);
+    expect(await get("bookings", query)).toHaveLength(2);
+    expect(await get("bookings", "q=qq2620000100")).toHaveLength(1);
+  });
+
+  test("reports reject inverted ranges, partial dates and invalid days", async () => {
+    const { token } = await makeAdmin();
+    for (const path of ["/reports/gst", "/dashboard/kpis", "/analytics/booking-overview"]) {
+      for (const query of ["start=2026-02-29&end=2026-03-02", "start=2026-12-01", "start=2026-01-02&end=2026-01-01"]) {
+        expect((await api("GET", `${path}?${query}`, token)).status).toBe(400);
+      }
+    }
+    const { reportRange } = require("../admin/utils/reportRange");
+    const range = reportRange({ range: "month" }, "30d", new Date("2026-12-31T18:30:00Z"));
+    expect(range.startDate.toISOString()).toBe("2026-12-31T18:30:00.000Z");
+    expect(range.endDate.toISOString()).toBe("2027-01-01T18:29:59.999Z");
+  });
+
+  test("paid cancellations and actual refund obligations are different metrics", async () => {
+    const { token } = await makeAdmin();
+    await makeBooking({ status: "CANCELLED" });
+    await makeBooking({ status: "CANCELLED" });
+    await makeBooking({ status: "COMPLETED", refundAmount: 120.5, refundStatus: "PENDING" });
+    const res = await api("GET", "/analytics/revenue-overview", token);
+    expect(res.data).toMatchObject({ paidCancellations: 2, refundCount: 1, refundRate: "33.3" });
+  });
+
+  test("multi-service orders do not count the order total against every line", async () => {
+    const { token } = await makeAdmin();
+    const services = [100, 300].map((price) => ({
+      name: "Sample " + price, serviceId: new mongoose.Types.ObjectId(), quantity: 1, price, lineTotal: price,
+    }));
+    await makeBooking({ services, baseAmount: 400, gstAmount: 72, totalAmount: 472 });
+    const { data } = await api("GET", "/analytics/service-analytics", token);
+    expect(data.highestRevenue.map((row) => row.revenue)).toEqual([300, 100]);
+  });
+});
+
+test("manual confirmation refuses a changed balance and cannot run twice", async () => {
+  const { token } = await makeAdmin("FinanceAdmin");
+  const booking = await makeBooking({ refundStatus: "PENDING", refundAmount: 212.50, refundedAmount: 10 });
+  const settle = (amount) => api("POST", `/payments/refunds/${booking._id}/complete`, token, {
+    referenceId: "mock-reference", expectedAmountInr: amount, expectedPaidBackInr: 10,
+  });
+  expect((await settle(202)).status).toBe(409);
+  expect((await Booking.findById(booking._id)).refundStatus).toBe("PENDING");
+  expect((await settle(202.50)).data.settledAmount).toBe(202.50);
+  expect((await settle(202.50)).status).toBe(409);
+});
+
+test("blank policy content cannot replace a published version", async () => {
+  const { token } = await makeAdmin();
+  const url = "/policies/terms";
+  expect((await api("POST", url, token, { content: "Retain this content" })).status).toBe(200);
+  expect((await api("POST", url, token, { content: "  " })).status).toBe(400);
+  expect((await api("GET", url, token)).data.content).toBe("Retain this content");
+});
+
+describe("Admin work queues", () => {
+  test("complaints search all pages by name, service, issue, description and QQ reference", async () => {
+    const { token } = await makeAdmin();
+    const first = await makeBooking();
+    const other = await makeBooking();
+    await User.updateOne({ _id: first.user }, { name: "Anita (East)" });
+    const target = await Complaint.create({
+      orderId: first._id, userId: first.user, issueType: "SERVICE_DELAYED", description: "Waited 45 minutes",
+    });
+    await Complaint.insertMany(Array.from({ length: 22 }, () => ({
+      orderId: other._id, userId: other.user, issueType: "OTHER", description: "Other request",
+    })));
+    const list = async (params) => (await api("GET", "/complaints?" + params, token)).data;
+    expect((await list("page=2&limit=20")).complaints).toHaveLength(3);
+    for (const term of ["anita (", "service delayed", "45 minutes", first.bookingNumber.toLowerCase(), target.id]) {
+      const result = await list("limit=20&q=" + encodeURIComponent(term));
+      expect(result.pagination.total).toBe(1);
+      expect(result.complaints[0]).toMatchObject({
+        id: target.id, order: { bookingNumber: first.bookingNumber, serviceName: "Facial" },
+      });
+    }
+    expect((await list("q=facial&issueType=SERVICE_DELAYED")).pagination.total).toBe(1);
+    expect((await list("status=CLOSED&q=facial")).pagination.total).toBe(0);
+    expect((await list("sort=oldest&limit=1")).complaints[0].id).toBe(target.id);
+    expect((await list("q=.*")).pagination.total).toBe(0);
+  });
+
+  test("customer and payment filters are applied before pagination", async () => {
+    const { token } = await makeAdmin();
+    const first = await makeBooking();
+    const second = await makeBooking({ payment: { status: "FAILED" } });
+    await User.updateOne({ _id: first.user }, { status: "BLOCKED" });
+    const get = async (path) => (await api("GET", path, token)).data;
+    expect((await get("/customers?status=BLOCKED&q=Asha"))[0].id).toBe(String(first.user));
+    expect((await get("/customers?status=ACTIVE&q=Asha"))[0].id).toBe(String(second.user));
+    const summary = await get("/customers/" + first.user + "?view=summary");
+    expect(summary.bookings[0].bookingNumber).toBe(first.bookingNumber);
+    expect(summary.bookings[0].payment).toBeUndefined();
+    expect(summary.bookings[0].address).toBeUndefined();
+    expect((await get("/bookings?payment=FAILED&pageSize=1"))[0]._id).toBe(second.id);
+    expect((await get("/bookings?payment=PAID&pageSize=1"))[0]._id).toBe(first.id);
+    expect((await api("GET", "/bookings?payment=unknown", token)).status).toBe(400);
+  });
+
+  test("blocked partners stay out of approved results and availability is independent", async () => {
+    const { token } = await makeAdmin();
+    const rows = [true, false, false].map((isBlocked, i) => ({
+      name: "Test " + i, phone: "909000000" + i, isBlocked, approvalStatus: "APPROVED", isOnline: i !== 2,
+    }));
+    await Partner.collection.insertMany(rows);
+    const names = async (params) => (await api("GET", "/partners?" + params, token)).data.map(p => p.name);
+    expect(await names("status=APPROVED&availability=online")).toEqual(["Test 1"]);
+    expect(await names("status=APPROVED&availability=offline")).toEqual(["Test 2"]);
+    expect(await names("status=BLOCKED")).toEqual(["Test 0"]);
+  });
+});

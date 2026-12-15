@@ -92,6 +92,17 @@ const couponSchema = new mongoose.Schema(
     },
 
     /* =====================
+       SELECTED CUSTOMERS
+       Set by an admin to show the coupon only to these customers. Empty (and
+       no assignedTo) = a public coupon everyone can see and use.
+    ===================== */
+    assignedUsers: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+      index: true,
+    },
+
+    /* =====================
        EXPIRY
     ===================== */
     expiresAt: {

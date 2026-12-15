@@ -4,12 +4,16 @@
  * shuts everything down at the end. Your real database is never touched.
  */
 const mongoose = require("mongoose");
-const { MongoMemoryServer } = require("mongodb-memory-server");
+const { MongoMemoryServer, MongoMemoryReplSet } = require("mongodb-memory-server");
 
 let mongo;
 
 beforeAll(async () => {
-  mongo = await MongoMemoryServer.create();
+  // The refund suites exercise transaction commits and rollbacks.
+  const needsTransactions = /(?:adminHighFixes|adminMediumFixes|prelaunchMoney)\.test\.js$/.test(expect.getState().testPath);
+  mongo = needsTransactions
+    ? await MongoMemoryReplSet.create({ replSet: { count: 1 } })
+    : await MongoMemoryServer.create();
   await mongoose.connect(mongo.getUri());
 });
 

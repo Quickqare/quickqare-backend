@@ -41,13 +41,16 @@ router.post("/:type",
   async (req, res) => {
     try {
       const { content, title } = req.body;
+      if (typeof content !== "string" || !content.trim()) {
+        return res.status(400).json({ success: false, message: "Policy content cannot be empty" });
+      }
       const type = req.params.type.toLowerCase();
       const fallback = resolveDefaultPolicy(type);
 
       const policy = await Policy.findOneAndUpdate(
         { type },
         {
-          content: content || fallback?.content || "",
+          content,
           title: title || fallback?.title || type,
           // Was req.admin?._id — a property that never exists, so this stayed empty.
           lastUpdatedBy: req.adminUser.id,

@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { DEFAULT_CUSTOMER_CANCEL_REASONS } = require("../../utils/cancelReasons");
 
 const adminSettingSchema = new mongoose.Schema(
   {
@@ -65,6 +66,42 @@ const adminSettingSchema = new mongoose.Schema(
       // no window on new bookings. 0 = no limit.
       freeCancelLimit:     { type: Number, default: 3, min: 0 },
       freeCancelLimitDays: { type: Number, default: 30, min: 1 },
+      // The free-cancel window also closes as soon as a professional is
+      // assigned (off = it lasts until they set off). Fixed on each booking.
+      freeCancelEndsOnAssign: { type: Boolean, default: false },
+      // A customer who cancels late can take QuickQare credits instead of a
+      // cash refund: the refund share plus this many extra percentage points
+      // (0 = the choice is not offered).
+      creditRefundBonusPercent: { type: Number, default: 0, min: 0, max: 100 },
+      // How many jobs a partner may cancel, and what it costs them
+      // (services/partnerLifecycle.service.js getPartnerCancelRules).
+      partnerDailyCancelLimit:        { type: Number, default: 1,  min: 1, max: 20 },
+      partnerWeeklyCancelLimit:       { type: Number, default: 5,  min: 1, max: 50 },
+      partnerSuspensionDays:          { type: Number, default: 7,  min: 1, max: 90 },
+      // Giving a job back this many hours (or more) before it starts is free,
+      // up to partnerFreeReleasesPerWeek a week (0 = never free).
+      partnerFreeReleaseMinHours:     { type: Number, default: 12, min: 0, max: 168 },
+      partnerFreeReleasesPerWeek:     { type: Number, default: 2,  min: 0, max: 20 },
+      // Flat ₹ taken from the partner's wallet for each cancel that counts as a
+      // strike; the late amount applies instead within partnerLateCancelWithinHours
+      // of the start (0 = use the normal amount). 0 = no penalty.
+      partnerCancelPenaltyInr:        { type: Number, default: 0,  min: 0, max: 10000 },
+      partnerLateCancelPenaltyInr:    { type: Number, default: 0,  min: 0, max: 10000 },
+      partnerLateCancelWithinHours:   { type: Number, default: 4,  min: 1, max: 168 },
+      // When a customer cancels late, the part of their payment we keep is
+      // shared with the partner whose time it cost: partnerFeeSharePercent of
+      // it (0 = off), once the partner has reached partnerFeeShareFrom.
+      partnerFeeSharePercent: { type: Number, default: 0, min: 0, max: 100 },
+      partnerFeeShareFrom: {
+        type: String,
+        enum: ["ASSIGNED", "ON_THE_WAY", "ARRIVED"],
+        default: "ON_THE_WAY",
+      },
+      // The reasons a customer picks from when cancelling.
+      customerReasons: {
+        type: [String],
+        default: () => [...DEFAULT_CUSTOMER_CANCEL_REASONS],
+      },
     },
 
     /* =============================================
@@ -74,7 +111,9 @@ const adminSettingSchema = new mongoose.Schema(
     wallet: {
       enabled:              { type: Boolean, default: true },
       maxPercentPerBooking: { type: Number, default: 20, min: 0, max: 90 },
-      expiryDays:           { type: Number, default: 90, min: 0 }, // 0 = never
+      expiryDays:           { type: Number, default: 365, min: 0 }, // days; admin picks 30/90/180/365, 0 = never
+      // Credits given once to every new sign-up. 0 = off.
+      signupBonusAmount:    { type: Number, default: 0, min: 0, max: 500 },
     },
 
     /* =============================================

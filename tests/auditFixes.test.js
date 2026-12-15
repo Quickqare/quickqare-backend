@@ -373,13 +373,13 @@ describe("partner password change needs proof beyond a bearer token", () => {
 
     const other = await call("POST", "/api/partner/auth/reset-password", {
       token,
-      body: { newPassword: "NewPass999", accessToken: issuePhoneProof("9123456789") },
+      body: { newPassword: "NewPass999", accessToken: issuePhoneProof("9123456789", "partner-change") },
     });
     expect(other.status).toBe(401);
 
     const own = await call("POST", "/api/partner/auth/reset-password", {
       token,
-      body: { newPassword: "NewPass999", accessToken: issuePhoneProof("9876500001") },
+      body: { newPassword: "NewPass999", accessToken: issuePhoneProof("9876500001", "partner-change") },
     });
     expect(own.status).toBe(200);
   });
@@ -589,6 +589,21 @@ describe("customer-fault (no refund) closes at the door", () => {
       partnerId: String(partner._id),
       totalAmount: 590,
     });
+  });
+
+  test("the partner is paid their share of the fee the customer forfeits (admin: Cancellations)", async () => {
+    const AdminSetting = require("../admin/models/AdminSetting");
+    const WalletTransaction = require("../models/WalletTransaction");
+    await AdminSetting.findOneAndUpdate({}, { $set: { "cancellation.partnerFeeSharePercent": 50 } }, { upsert: true });
+    const partner = await makeApprovedPartner();
+    const booking = await makeJob(partner, { ...waitedAtDoor(), payment: { status: "PAID" } });
+
+    const res = await cancelAtDoor(booking, partner, "Customer not reachable");
+
+    expect(res.body.success).toBe(true);
+    const txn = await WalletTransaction.findOne({ partnerId: partner._id, reason: "cancellation_compensation" }).lean();
+    expect(txn).toMatchObject({ amount: 295, type: "credit" }); // 50% of the ₹590 kept
+    expect((await Booking.findById(booking._id).lean()).cancellationPartnerShare.amount).toBe(295);
   });
 
   test("a teammate's or pre-arrival report doesn't turn a partner-fault cancel into a no-refund close", async () => {

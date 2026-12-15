@@ -199,6 +199,13 @@ router.post(
   bookingController.reportBookingIssue
 );
 
+// What cancelling would refund right now (cash, and credits when offered)
+router.get(
+  "/user/cancel-quote/:bookingId",
+  userAuth,
+  bookingController.getCancelQuote
+);
+
 // User cancel
 router.patch(
   "/user/cancel/:bookingId",

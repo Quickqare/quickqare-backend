@@ -271,3 +271,30 @@ describe("handleRefundWebhook", () => {
     await expect(handleRefundWebhook("refund.failed", { id: "r", payment_id: "pay_none", amount: 100 })).resolves.toBeUndefined();
   });
 });
+
+describe("reviewed refund amounts", () => {
+  test("a stale review never reaches the provider", async () => {
+    const booking = await makeBooking();
+    const adminId = new mongoose.Types.ObjectId();
+    const result = await issueAutoRefund(booking._id, { adminId, reviewed: { amount: 300, paidBack: 0 } });
+    expect(result.status).toBe("skipped");
+    expect(mockRefund).not.toHaveBeenCalled();
+    expect(mockFetchRefunds).not.toHaveBeenCalled();
+    expect((await Booking.findById(booking._id)).refundStatus).toBe("PENDING");
+  });
+
+  test("reviewed fractional balance is sent exactly once in paise", async () => {
+    const booking = await makeBooking({ refundAmount: 442.50 });
+    const options = { adminId: new mongoose.Types.ObjectId(), reviewed: { amount: 442.5, paidBack: 0 } };
+    await Promise.all([issueAutoRefund(booking._id, options), issueAutoRefund(booking._id, options)]);
+    expect(mockRefund).toHaveBeenCalledTimes(1);
+    expect(mockRefund).toHaveBeenCalledWith("pay_1", expect.objectContaining({ amount: 44250 }));
+  });
+
+  test("an earlier refund missing at the provider never increases the approved amount", async () => {
+    const booking = await makeBooking({ refundAmount: 375, refundedAmount: 100 });
+    await issueAutoRefund(booking._id, { adminId: new mongoose.Types.ObjectId(), reviewed: { amount: 275, paidBack: 100 } });
+    expect(mockRefund).not.toHaveBeenCalled();
+    expect((await Booking.findById(booking._id)).refundStatus).toBe("PENDING");
+  });
+});

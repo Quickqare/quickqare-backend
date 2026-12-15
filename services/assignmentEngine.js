@@ -1,5 +1,4 @@
 const Booking = require("../models/Booking");
-const User = require("../models/User");
 const Partner = require("../models/Partner");
 const {
   findEligiblePartnersForBooking,
@@ -23,7 +22,6 @@ const { sendJobAssignedPush } = require("./pushNotification.service");
 const { dutyStateReset } = require("./partnerDuty.service");
 const { calculatePartnerSettlement } = require("./partnerSettlement.service");
 const { getH3CellsForStage } = require("../utils/h3");
-const { jobContact } = require("../utils/receiverContact");
 // Shared cached AdminSetting.useH3Zones flag. Re-exported below because
 // several modules (booking/partner controllers, zone routes, slotCapacity)
 // historically import it from this engine.
@@ -680,25 +678,10 @@ async function assignBooking(bookingId, opts = {}) {
 
       // Emit Socket.io events to all assigned partners
       if (global.io) {
-        const user = await User.findById(booking.user)
-          .select("name phone")
-          .lean();
-
         const firstServiceName =
           booking.services?.[0]?.name ||
           booking.serviceCategory ||
           "Service";
-
-        const customerLongitude = Array.isArray(booking.location?.coordinates)
-          ? Number(booking.location.coordinates[0])
-          : null;
-
-        const customerLatitude = Array.isArray(booking.location?.coordinates)
-          ? Number(booking.location.coordinates[1])
-          : null;
-
-        // Whoever is at the address: the account holder, or the person they booked for.
-        const contact = jobContact(booking, user);
 
         const assignmentPayload = {
           id: booking._id?.toString(),
@@ -707,15 +690,11 @@ async function assignBooking(bookingId, opts = {}) {
           serviceName: firstServiceName,
           serviceCategory: booking.serviceCategory || "general",
           isACJob: acBooking,
-          customerName: contact.name,
-          customerPhone: contact.phone,
-          address: booking.address?.trim() || "",
-          houseDetails: booking.houseDetails?.trim() || null,
-          landmark: booking.landmark?.trim() || null,
+          // Visit details are only fetched via the authenticated job API.
+          customerName: "Customer",
+          customerPhone: "",
+          address: "",
           pincode: booking.pincode || "",
-          customerLatitude,
-          customerLongitude,
-          location: booking.location || null,
           amount: Number(booking.totalAmount || 0),
           price: Number(booking.totalAmount || 0),
           scheduledDate: booking.scheduledDate,

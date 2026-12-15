@@ -16,9 +16,10 @@ function randomAlphaNum(length) {
 /* Short, user-friendly booking reference shown on UI / SMS / support calls */
 function generateBookingNumber() {
   const year = String(new Date().getFullYear()).slice(-2);
-  const ts = Date.now().toString(36).slice(-5).toUpperCase();
-  const rnd = randomAlphaNum(2);
-  return `QQ${year}${ts}${rnd}`;
+  // Keep QQ + YY + seven characters. When several requests shared the same
+  // millisecond, the previous five timestamp characters left just 36² choices
+  // before any insert was visible to the others. Use all 36⁷ choices.
+  return `QQ${year}${randomAlphaNum(7)}`;
 }
 
 const bookingSchema = new mongoose.Schema(
@@ -403,6 +404,15 @@ const bookingSchema = new mongoose.Schema(
       default: "PENDING_PAYMENT",
     },
 
+    // The partner's share of the cancellation fee, paid into their wallet when a
+    // customer cancels late (services/cancellationCompensation.service.js).
+    cancellationPartnerShare: {
+      partnerId: { type: mongoose.Schema.Types.ObjectId, ref: "Partner", default: null },
+      amount: { type: Number, default: 0 },
+      percent: { type: Number, default: 0 },
+      paidAt: { type: Date, default: null },
+    },
+
     cancelledBy: {
       type: String,
       // "admin" covers force-cancel / manual cancel from the admin panel.
@@ -568,6 +578,12 @@ const bookingSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // The window also closes once a professional is assigned (admin setting
+    // cancellation.freeCancelEndsOnAssign, fixed at booking time).
+    freeCancelEndsOnPartnerAssigned: {
+      type: Boolean,
+      default: false,
+    },
     // No window was given because the customer had used up their free
     // cancels (AdminSetting.cancellation.freeCancelLimit).
     freeCancelBlockedByLimit: {
@@ -593,6 +609,22 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       enum: ["NONE", "PENDING", "PROCESSED", "FAILED"],
       default: "NONE",
+    },
+
+    // The customer chose QuickQare credits instead of a cash refund when
+    // cancelling late (services/cancelCredits.service.js). amount = credits
+    // given (the refund share plus the admin's bonus); baseAmount = the cash
+    // refund they would otherwise have got; issuedAt stays null until the
+    // credits are in the wallet (a missed write is retried on the next wallet read).
+    refundCredits: {
+      type: {
+        _id: false,
+        amount: { type: Number, default: 0 },
+        baseAmount: { type: Number, default: 0 },
+        percent: { type: Number, default: 0 },
+        issuedAt: { type: Date, default: null },
+      },
+      default: undefined,
     },
 
     // How much of refundAmount has already gone back to the customer.
@@ -634,6 +666,7 @@ const bookingSchema = new mongoose.Schema(
     // Lifecycle timestamps for SLA tracking. These were previously written by
     // the partner lifecycle endpoints but silently DROPPED by strict mode
     // because the fields didn't exist in the schema.
+    onTheWayPartner: { type: mongoose.Schema.Types.ObjectId, ref: "Partner", select: false },
     onTheWayAt: {
       type: Date,
       default: null,
@@ -883,9 +916,11 @@ const bookingSchema = new mongoose.Schema(
       default: 0,
     },
 
+    estimateVersion: { type: Number, default: 0 },
+    estimateClosed: { type: Boolean, default: false },
     estimateStatus: {
       type: String,
-      enum: ["none", "pending", "approved", "rejected"],
+      enum: ["none", "pending", "approved", "rejected", "withdrawn"],
       default: "none",
     },
 
@@ -1031,6 +1066,8 @@ bookingSchema.index({ additionalPartners: 1, status: 1, scheduledDate: 1 });
 // with an equality/$in on status (± a time bound). The status prefix alone
 // cuts each scan from the whole collection to just the rows in that status.
 bookingSchema.index({ status: 1, scheduledStartAt: 1 });
+bookingSchema.index({ createdAt: 1 });
+bookingSchema.index({ refundStatus: 1, refundAttempts: 1 });
 
 /* ======================
    PRE-SAVE: AUTO-GENERATE BOOKING NUMBER

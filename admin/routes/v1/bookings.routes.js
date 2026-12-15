@@ -1,3 +1,4 @@
+const { decimalInput } = require("../../utils/decimalInput");
 const express = require("express");
 const mongoose = require("mongoose");
 const Booking = require("../../../models/Booking");
@@ -135,11 +136,10 @@ async function notifyPartnerOfAssignment(booking, partner) {
       _id: booking._id.toString(),
       serviceName: booking.primaryService?.name || booking.serviceCategory || "Service",
       serviceCategory: booking.serviceCategory || undefined,
-      customerName: booking.user?.name || "Customer",
-      customerPhone: booking.user?.phone || "",
-      address: booking.address || "",
+      customerName: "Customer",
+      customerPhone: "",
+      address: "",
       pincode: booking.pincode || undefined,
-      location: booking.location || undefined,
       scheduledDate: booking.scheduledDate || undefined,
       scheduledTime: booking.scheduledTime || undefined,
       scheduledStartAt: booking.scheduledStartAt || undefined,
@@ -203,13 +203,24 @@ router.get("/", async (req, res) => {
     const { page, pageSize, skip, limit } = getPagination(req);
     const where = {};
     if (status) where.status = status;
+    const payment = asSingleString(req.query.payment);
+    if (payment) {
+      if (!["PENDING", "PAID", "FAILED"].includes(payment)) {
+        return fail(res, 400, "VALIDATION_ERROR", "Invalid payment status");
+      }
+      where["payment.status"] = payment;
+    }
+    const direction = req.query.sort === "oldest" ? 1 : -1;
 
     const { start, end } = req.query;
-    if (start || end) {
-      where.createdAt = {};
-      if (start) { const s = new Date(start); if (!isNaN(s)) where.createdAt.$gte = s; }
-      if (end)   { const e = new Date(end);   if (!isNaN(e)) where.createdAt.$lte = e; }
-      if (!Object.keys(where.createdAt).length) delete where.createdAt;
+    if (start !== undefined || end !== undefined) {
+      const { boundary } = require("../../utils/reportRange");
+      const from = boundary(start);
+      const to = boundary(end, true);
+      if ((start !== undefined && !from) || (end !== undefined && !to) || (from && to && from > to)) {
+        return fail(res, 400, "VALIDATION_ERROR", "Invalid booking dates", null, { requestId: req.requestId });
+      }
+      where.createdAt = { ...(from ? { $gte: from } : {}), ...(to ? { $lte: to } : {}) };
     }
 
     const q = String(asSingleString(req.query.q) || "").trim();
@@ -222,6 +233,7 @@ router.get("/", async (req, res) => {
         .select("_id").lean();
       const userIds = userMatches.map((u) => u._id);
       const orClauses = [{ user: { $in: userIds } }];
+      orClauses.push({ bookingNumber: q.toUpperCase() });
       if (isObjectId) orClauses.push({ _id: new mongoose.Types.ObjectId(q) });
       where.$or = orClauses;
     }
@@ -234,7 +246,7 @@ router.get("/", async (req, res) => {
         .populate("user", "name phone email")
         .populate("partner", "name phone approvalStatus rating selfieUrl")
         .populate("primaryService", "name imageUrl duration price")
-        .sort({ createdAt: -1 })
+          .sort({ createdAt: direction, _id: direction })
         .skip(skip)
         .limit(limit)
         .lean(),
@@ -417,6 +429,10 @@ router.post("/:id/assign", audit("admin.bookings.assign"), async (req, res) => {
     }
 
     // Safeguard: partner must be active and approved
+    const photoPolicy = await require("../../models/AdminSetting").findOne().select("partnerSelfieRequired").lean();
+    if (photoPolicy?.partnerSelfieRequired && (!partner.selfieUrl?.trim() || partner.selfieVerificationStatus !== "APPROVED")) {
+      return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "This partner needs an approved selfie.", null, { requestId: req.requestId });
+    }
     if (partner.approvalStatus !== "APPROVED" || partner.isBlocked) {
       return fail(res, 400, "PARTNER_NOT_ELIGIBLE", "Partner is not approved or is blocked", null, { requestId: req.requestId });
     }
@@ -572,6 +588,10 @@ router.post("/:id/reassign", audit("admin.bookings.reassign"), async (req, res) 
     if (!newPartner) return fail(res, 404, "NOT_FOUND", "Partner not found", null, { requestId: req.requestId });
 
     // Safeguard: partner must be active and approved
+    const photoPolicy = await require("../../models/AdminSetting").findOne().select("partnerSelfieRequired").lean();
+    if (photoPolicy?.partnerSelfieRequired && (!newPartner.selfieUrl?.trim() || newPartner.selfieVerificationStatus !== "APPROVED")) {
+      return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "This partner needs an approved selfie.", null, { requestId: req.requestId });
+    }
     if (newPartner.approvalStatus !== "APPROVED" || newPartner.isBlocked) {
       return fail(res, 400, "PARTNER_NOT_ELIGIBLE", "Partner is not approved or is blocked", null, { requestId: req.requestId });
     }
@@ -927,7 +947,7 @@ router.post("/:id/force-cancel", audit("admin.bookings.force_cancel"), async (re
 async function requestRefund(req, res) {
   try {
     const bookingId = asSingleString(req.params.id);
-    const amountInr = Number(req.body.amountInr);
+    const amountInr = decimalInput(req.body.amountInr);
     const reason = String(req.body.reason || "").trim();
 
     if (!bookingId || !mongoose.Types.ObjectId.isValid(bookingId)) {
@@ -939,7 +959,10 @@ async function requestRefund(req, res) {
       });
     }
 
-    const result = await recordRefundOwed({ bookingId, amountInr, reason, adminId: req.adminUser.id });
+    const result = await recordRefundOwed({
+      bookingId, amountInr, reason, adminId: req.adminUser.id,
+      expectedRefundTotalInr: req.body.expectedRefundTotalInr,
+    });
     if (result.error) {
       return fail(res, result.error.status, result.error.code, result.error.message, null, {
         requestId: req.requestId,

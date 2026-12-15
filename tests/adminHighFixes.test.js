@@ -556,3 +556,24 @@ describe("partner delete (fix 3)", () => {
     expect(after.partner).toBeNull();
   });
 });
+
+test("required photos gate both partner approval routes and cannot be approved while absent", async () => {
+  const root = await makeAdmin("SuperAdmin");
+  const partner = await makePartner({ approvalStatus: "PENDING" });
+  await require("../admin/models/AdminSetting").findOneAndUpdate({}, { partnerSelfieRequired: true }, { upsert: true });
+  const approve = route => api("PATCH", "/partners/" + partner._id + "/" + route, root.token, { status: "APPROVED" });
+  for (const route of ["selfie-verification", "approval", "status"]) expect((await approve(route)).status).toBe(409);
+  await Partner.updateOne({ _id: partner._id }, { selfieUrl: "/uploads/example.jpg" });
+  expect((await approve("approval")).status).toBe(409);
+  expect((await approve("selfie-verification")).status).toBe(200);
+  expect((await approve("approval")).status).toBe(200);
+  await Partner.updateOne({ _id: partner._id }, { selfieVerificationStatus: "PENDING" });
+  expect((await approve("status")).status).toBe(409);
+  const booking = await makeBooking();
+  for (const route of ["assign", "reassign"]) {
+    const response = await api("POST", "/bookings/" + booking._id + "/" + route, root.token, {
+      partnerId: String(partner._id), reason: "Testing review gate",
+    });
+    expect(response.status).toBe(409);
+  }
+});

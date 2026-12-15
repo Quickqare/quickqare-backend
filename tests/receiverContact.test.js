@@ -304,6 +304,7 @@ describe("what the partner apps show as 'the customer'", () => {
       totalAmount: 1180,
       scheduledDate: new Date(),
       scheduledTime: "10:00 AM",
+      scheduledStartAt: new Date(),
       location: { type: "Point", coordinates: [88.36, 22.57] },
       pincode: "700016",
       address: "12 Park Street",
@@ -344,7 +345,7 @@ describe("what the partner apps show as 'the customer'", () => {
     for (const job of jobs) {
       expect(job.customerPhone).toBe("");
       // the rest of the record stays for the partner's history
-      expect(job.customerName).toBe("Ravi Kumar");
+      expect(job).toMatchObject({ customerName: "Customer", address: "", customerLatitude: null, customerLongitude: null });
     }
   });
 
@@ -378,7 +379,7 @@ describe("what the partner apps show as 'the customer'", () => {
     const byId = new Map(res.body.jobs.map((j) => [j.bookingId, j]));
 
     expect(byId.get(String(live._id))).toMatchObject({ customerName: "Ravi Kumar", customerPhone: "9876500002" });
-    expect(byId.get(String(done._id))).toMatchObject({ customerName: "Ravi Kumar", customerPhone: "" });
+    expect(byId.get(String(done._id))).toMatchObject({ customerName: "Customer", customerPhone: "", address: "" });
     expect(byId.get(String(noReceiver._id))).toMatchObject({ customerName: "Asha", customerPhone: "9876500101" });
   });
 });
@@ -404,6 +405,7 @@ describe("guest mehendi added on the spot", () => {
       totalAmount: 5900,
       scheduledDate: new Date(),
       scheduledTime: "10:00 AM",
+      scheduledStartAt: new Date(),
       location: { type: "Point", coordinates: [88.36, 22.57] },
       pincode: "700016",
       address: "12 Park Street",
@@ -477,19 +479,15 @@ describe("the job offer the engine sends when it assigns a booking", () => {
     return offer.payload;
   };
 
-  test("names the person at the address, with their number", async () => {
-    const payload = await assignedPayload({ receiverName: "Ravi Kumar", receiverPhone: "9876500002" });
-
-    expect(payload.customerName).toBe("Ravi Kumar");
-    expect(payload.customerPhone).toBe("9876500002");
-  });
-
-  test("names the account holder when the booking names no one else", async () => {
-    const payload = await assignedPayload({});
-
-    expect(payload.customerName).toBe("Asha");
-    expect(payload.customerPhone).toBe("9876500101");
-  });
+  test.each([{ receiverName: "Ravi Kumar", receiverPhone: "9876500002" }, {}])(
+    "assignment events omit customer and route details %#", async (receiver) => {
+      const payload = await assignedPayload(receiver);
+      expect(payload).toMatchObject({ customerName: "Customer", customerPhone: "", address: "" });
+      for (const key of ["houseDetails", "landmark", "location", "customerLatitude", "customerLongitude"]) {
+        expect(payload).not.toHaveProperty(key);
+      }
+    }
+  );
 });
 
 /* ---------- creating a booking ---------- */

@@ -12,73 +12,34 @@ const { success, fail } = require("../../utils/response");
 const router = express.Router();
 router.use(authenticateAdmin, authorize(PERMISSIONS.ANALYTICS_READ));
 
-function daysAgo(n) {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  d.setDate(d.getDate() - n);
-  return d;
-}
+const { requireRange, TIMEZONE, dailyId } = require("../../utils/reportRange");
+const { round2 } = require("../../services/refund.service");
+router.use(requireRange("30d"));
 
-function parseRange(req) {
-  const { range, start, end } = req.query;
-  const now = new Date();
-  let startDate, endDate;
-
-  endDate = new Date(now);
-  endDate.setHours(23, 59, 59, 999);
-
-  if (start && end) {
-    startDate = new Date(start);
-    startDate.setHours(0, 0, 0, 0);
-    endDate = new Date(end);
-    endDate.setHours(23, 59, 59, 999);
-    return { startDate, endDate };
+router.get("/comparison", async (req, res) => {
+  try {
+    const data = await require("../../services/periodComparison").comparePeriods(req.reportRange);
+    if (!data) return fail(res, 400, "INVALID_RANGE", "Select up to 366 complete IST days.");
+    return success(res, data);
+  } catch {
+    return fail(res, 500, "COMPARISON_FAILED", "Unable to compare periods.");
   }
+});
 
-  switch (String(range || "30d")) {
-    case "today":
-      startDate = new Date(now);
-      startDate.setHours(0, 0, 0, 0);
-      endDate = new Date(now);
-      endDate.setHours(23, 59, 59, 999);
-      break;
-    case "yesterday": {
-      const y = new Date(now);
-      y.setDate(y.getDate() - 1);
-      startDate = new Date(y);
-      startDate.setHours(0, 0, 0, 0);
-      endDate = new Date(y);
-      endDate.setHours(23, 59, 59, 999);
-      break;
-    }
-    case "7d":
-      startDate = daysAgo(6);
-      break;
-    case "30d":
-      startDate = daysAgo(29);
-      break;
-    case "month":
-      startDate = new Date(now.getFullYear(), now.getMonth(), 1);
-      startDate.setHours(0, 0, 0, 0);
-      break;
-    case "year":
-      startDate = new Date(now.getFullYear(), 0, 1);
-      startDate.setHours(0, 0, 0, 0);
-      break;
-    default: {
-      const days = Math.min(Math.max(parseInt(range) || 30, 1), 365);
-      startDate = daysAgo(days - 1);
-    }
+router.get("/monitor", async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store");
+    return success(res, await require("../../services/operationsMonitor").readMonitor(req.adminUser.permissions));
+  } catch {
+    return fail(res, 500, "MONITOR_FAILED", "Unable to read operations checks.");
   }
-
-  return { startDate, endDate };
-}
+});
 
 // ─── BOOKING OVERVIEW ─────────────────────────────────────────────────────────
 
 router.get("/booking-overview", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
     const periodMs = endDate.getTime() - startDate.getTime();
     const prevEnd = new Date(startDate.getTime() - 1);
     const prevStart = new Date(prevEnd.getTime() - periodMs);
@@ -133,8 +94,8 @@ router.get("/booking-overview", async (req, res) => {
       active: cur[0]?.active || 0,
       pendingPayments: cur[0]?.pendingPayments || 0,
       growthPct,
-      commission: Math.round(settlement[0]?.commission || 0),
-      technicianEarnings: Math.round(settlement[0]?.technicianEarnings || 0),
+      commission: round2(settlement[0]?.commission || 0),
+      technicianEarnings: round2(settlement[0]?.technicianEarnings || 0),
     });
   } catch (error) {
     return fail(res, 500, "ANALYTICS_BOOKING_OVERVIEW_FAILED", "Unable to fetch booking overview", error.message);
@@ -145,37 +106,33 @@ router.get("/booking-overview", async (req, res) => {
 
 router.get("/revenue-overview", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
-    const [gmvData, refundCount] = await Promise.all([
-      Booking.aggregate([
-        { $match: { createdAt: { $gte: startDate, $lte: endDate }, "payment.status": "PAID" } },
-        {
-          $group: {
-            _id: null,
-            gmv: { $sum: "$totalAmount" },
-            count: { $sum: 1 },
-            avgAOV: { $avg: "$totalAmount" },
-            totalDiscount: { $sum: "$discountAmount" },
-          },
-        },
-      ]),
-      Booking.countDocuments({
-        createdAt: { $gte: startDate, $lte: endDate },
-        status: "CANCELLED",
-        "payment.status": "PAID",
-      }),
+    const gmvData = await Booking.aggregate([
+      { $match: { createdAt: { $gte: startDate, $lte: endDate }, "payment.status": "PAID" } },
+      { $group: {
+        _id: null,
+        gmv: { $sum: "$totalAmount" },
+        count: { $sum: 1 },
+        avgAOV: { $avg: "$totalAmount" },
+        totalDiscount: { $sum: "$discountAmount" },
+        paidCancellations: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
+        refundCount: { $sum: { $cond: [{ $and: [
+          { $in: ["$refundStatus", ["PENDING", "PROCESSED"]] }, { $gt: ["$refundAmount", 0] },
+        ] }, 1, 0] } },
+      } },
     ]);
-
+    const refundCount = gmvData[0]?.refundCount || 0;
     const gmv = gmvData[0]?.gmv || 0;
     const count = gmvData[0]?.count || 0;
 
     return success(res, {
       gmv,
-      aov: Math.round(gmvData[0]?.avgAOV || 0),
+      aov: round2(gmvData[0]?.avgAOV || 0),
       totalBookings: count,
-      totalDiscount: Math.round(gmvData[0]?.totalDiscount || 0),
+      totalDiscount: round2(gmvData[0]?.totalDiscount || 0),
       refundCount,
+      paidCancellations: gmvData[0]?.paidCancellations || 0,
       refundRate: count > 0 ? ((refundCount / count) * 100).toFixed(1) : "0.0",
     });
   } catch (error) {
@@ -185,13 +142,13 @@ router.get("/revenue-overview", async (req, res) => {
 
 router.get("/aov-trend", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate }, "payment.status": "PAID" } },
       {
         $group: {
-          _id: { y: { $year: "$createdAt" }, m: { $month: "$createdAt" }, d: { $dayOfMonth: "$createdAt" } },
+          _id: dailyId,
           aov: { $avg: "$totalAmount" },
           bookings: { $sum: 1 },
         },
@@ -207,7 +164,7 @@ router.get("/aov-trend", async (req, res) => {
 
 router.get("/revenue-by-city", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate }, "payment.status": "PAID" } },
@@ -223,7 +180,7 @@ router.get("/revenue-by-city", async (req, res) => {
 
 router.get("/service-mix", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
@@ -250,9 +207,18 @@ router.get("/service-mix", async (req, res) => {
 
 router.get("/service-analytics", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
     const match = { createdAt: { $gte: startDate, $lte: endDate } };
 
+    // A multi-service booking contributes each item's line value once.
+    // This is gross line value before order-level discounts and taxes.
+    const lineValue = { $ifNull: ["$services.lineTotal", {
+      $cond: [
+        { $ne: [{ $ifNull: ["$services.price", null] }, null] },
+        { $multiply: ["$services.price", { $ifNull: ["$services.quantity", 1] }] },
+        { $ifNull: ["$baseAmount", "$totalAmount"] },
+      ],
+    }] };
     const [mostBooked, highestRevenue, peakDays] = await Promise.all([
       Booking.aggregate([
         { $match: match },
@@ -266,7 +232,7 @@ router.get("/service-analytics", async (req, res) => {
               ],
             },
             bookings: { $sum: 1 },
-            revenue: { $sum: { $ifNull: ["$services.price", "$totalAmount"] } },
+            revenue: { $sum: { $cond: [{ $eq: ["$payment.status", "PAID"] }, lineValue, 0] } },
           },
         },
         { $sort: { bookings: -1 } },
@@ -283,7 +249,7 @@ router.get("/service-analytics", async (req, res) => {
                 { $ifNull: ["$serviceCategory", "Other"] },
               ],
             },
-            revenue: { $sum: "$totalAmount" },
+            revenue: { $sum: lineValue },
             bookings: { $sum: 1 },
           },
         },
@@ -294,7 +260,7 @@ router.get("/service-analytics", async (req, res) => {
         { $match: match },
         {
           $group: {
-            _id: { $dayOfWeek: "$createdAt" },
+            _id: { $dayOfWeek: { date: "$createdAt", timezone: TIMEZONE } },
             bookings: { $sum: 1 },
           },
         },
@@ -318,7 +284,7 @@ router.get("/service-analytics", async (req, res) => {
 
 router.get("/peak-hours", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
@@ -336,7 +302,7 @@ router.get("/peak-hours", async (req, res) => {
 
 router.get("/customer-overview", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const [totalCustomers, repeatData, ltvData, activeUserIds, newInPeriod] = await Promise.all([
       User.countDocuments({}),
@@ -369,7 +335,7 @@ router.get("/customer-overview", async (req, res) => {
       newCustomers: newInPeriod,
       repeatRate: total > 0 ? Math.round((repeaters / total) * 100) : 0,
       retentionRate: totalCustomers > 0 ? Math.round((activeUserIds.length / totalCustomers) * 100) : 0,
-      avgLTV: Math.round(ltvData[0]?.avgLTV || 0),
+      avgLTV: round2(ltvData[0]?.avgLTV || 0),
     });
   } catch (error) {
     return fail(res, 500, "ANALYTICS_CUSTOMER_OVERVIEW_FAILED", "Unable to fetch customer overview", error.message);
@@ -378,13 +344,13 @@ router.get("/customer-overview", async (req, res) => {
 
 router.get("/customer-trend", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await User.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
       {
         $group: {
-          _id: { y: { $year: "$createdAt" }, m: { $month: "$createdAt" }, d: { $dayOfMonth: "$createdAt" } },
+          _id: dailyId,
           newCustomers: { $sum: 1 },
         },
       },
@@ -436,7 +402,7 @@ router.get("/top-customers", async (req, res) => {
 
 router.get("/partner-overview", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const [totalApproved, onlineNow, ratingData, completionData, acceptanceData] = await Promise.all([
       Partner.countDocuments({ approvalStatus: "APPROVED", isBlocked: false }),
@@ -493,7 +459,7 @@ router.get("/partner-overview", async (req, res) => {
 router.get("/partner-leaderboard", async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit) || 10, 50);
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Booking.aggregate([
       { $match: { status: "COMPLETED", partner: { $ne: null }, createdAt: { $gte: startDate, $lte: endDate } } },
@@ -551,7 +517,7 @@ router.get("/rating-distribution", async (req, res) => {
 
 router.get("/booking-funnel", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
     const match = { createdAt: { $gte: startDate, $lte: endDate } };
 
     const [total, paid, assigned, inProgress, completed] = await Promise.all([
@@ -579,13 +545,13 @@ router.get("/booking-funnel", async (req, res) => {
 
 router.get("/cancellation-trend", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
       {
         $group: {
-          _id: { y: { $year: "$createdAt" }, m: { $month: "$createdAt" }, d: { $dayOfMonth: "$createdAt" } },
+          _id: dailyId,
           total: { $sum: 1 },
           cancelled: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
         },
@@ -601,7 +567,7 @@ router.get("/cancellation-trend", async (req, res) => {
 
 router.get("/complaint-breakdown", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const rows = await Complaint.aggregate([
       { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
@@ -619,12 +585,12 @@ router.get("/complaint-breakdown", async (req, res) => {
 
 router.get("/geographic", async (req, res) => {
   try {
-    const { startDate, endDate } = parseRange(req);
+    const { startDate, endDate } = req.reportRange;
 
     const [demand, supply] = await Promise.all([
       Booking.aggregate([
         { $match: { createdAt: { $gte: startDate, $lte: endDate } } },
-        { $group: { _id: "$pincode", bookings: { $sum: 1 }, revenue: { $sum: "$totalAmount" } } },
+        { $group: { _id: "$pincode", bookings: { $sum: 1 }, revenue: { $sum: { $cond: [{ $eq: ["$payment.status", "PAID"] }, "$totalAmount", 0] } } } },
         { $sort: { bookings: -1 } },
         { $limit: 20 },
       ]),
@@ -660,7 +626,7 @@ router.get("/live-stats", async (req, res) => {
       Partner.countDocuments({ isOnline: true, isBlocked: false }),
       Booking.countDocuments({ status: { $in: ["IN_PROGRESS", "ARRIVED"] } }),
       Booking.countDocuments({ status: { $in: ["PARTNER_ACCEPTED", "ON_THE_WAY"] } }),
-      Booking.countDocuments({ status: { $in: ["SEARCHING", "QUEUED", "PENDING_ASSIGNMENT", "ASSIGNED", "CONFIRMED"] } }),
+      Booking.countDocuments({ status: { $in: ["SEARCHING", "QUEUED", "PENDING_ASSIGNMENT", "NO_PARTNER_AVAILABLE", "NEEDS_RESCHEDULING"] }, partner: null, "payment.status": "PAID" }),
       Booking.find({ status: { $in: ["IN_PROGRESS", "ARRIVED", "PARTNER_ACCEPTED", "ON_THE_WAY", "ASSIGNED", "CONFIRMED"] } })
         .sort({ scheduledDate: 1 })
         .limit(10)

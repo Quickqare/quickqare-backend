@@ -6,7 +6,13 @@ const Category = require("../models/Category");
 const SubCategory = require("../models/SubCategory");
 const { creditWallet, debitWallet } = require("./partnerWallet.controller");
 const { getAvailableSlots, explainNoSlots } = require("../services/slotAvailability_service");
-const { spendCredits, restorePendingForUser } = require("../services/userWallet.service");
+const {
+  spendCredits,
+  restorePendingForUser,
+  getCreditRefundOffer,
+  issueCancellationCredits,
+} = require("../services/userWallet.service");
+const { payPartnerCancellationShare } = require("../services/cancellationCompensation.service");
 const { assignBooking, reassignBooking } = require("../services/assignmentEngine");
 const { deriveH3Cell } = require("../utils/h3");
 const { getSensitiveFileUrl } = require("../utils/sensitiveFileUrl");
@@ -748,6 +754,8 @@ exports.createBooking = async (req, res) => {
           amount: baseAmount,
           customerId: req.user?._id || null,
           serviceIds: bookingServices.map((s) => String(s.serviceId)),
+          // A coupon limited to certain services discounts only those lines.
+          lines: bookingServices.map((s) => ({ serviceId: String(s.serviceId), amount: s.lineTotal })),
         });
 
         discountAmount = couponResult.discount;
@@ -915,7 +923,8 @@ exports.createBooking = async (req, res) => {
         const walletAmount = useCredits
           ? await spendCredits({
               userId: req.user._id,
-              billTotal: pricing.totalAmount,
+              // Credits cover the service price only — never the fees and taxes.
+              eligibleAmount: pricing.breakdown?.taxableAmount ?? pricing.baseAmount - pricing.discountAmount,
               bookingId,
               session,
             })
@@ -1084,15 +1093,6 @@ exports.markOnTheWay = async (req, res) => {
           },
         }
       );
-      if (global.io) {
-        global.io.to(`user_${booking.user}`).emit("partner_location_update", {
-          bookingId: booking._id.toString(),
-          partnerId: pid,
-          latitude: startLat,
-          longitude: startLng,
-          updatedAt: now,
-        });
-      }
     }
 
     // ETA — naive haversine + 3 min/km (Indian traffic baseline)
@@ -1132,11 +1132,13 @@ exports.markOnTheWay = async (req, res) => {
     // could overwrite a concurrent transition (cancel, reassignment) with
     // stale state. Same pattern as markArrived/startService.
     const updated = await Booking.findOneAndUpdate(
-      { _id: booking._id, status: { $in: ["PARTNER_ACCEPTED", "CONFIRMED"] } },
+      { _id: booking._id, status: { $in: ["PARTNER_ACCEPTED", "CONFIRMED"] },
+        $or: [{ partner: partnerId }, { additionalPartners: partnerId }] },
       {
         $set: {
           status: "ON_THE_WAY",
           onTheWayAt: new Date(),
+          onTheWayPartner: partnerId,
           estimatedArrivalAt,
         },
       },
@@ -1145,6 +1147,12 @@ exports.markOnTheWay = async (req, res) => {
 
     if (!updated) {
       return res.status(409).json({ message: "Booking status changed concurrently — please refresh" });
+    }
+
+    if (hasStartCoords) {
+      await require("../services/tripLocation").publishTripPoint(
+        updated._id, partnerId, startLat, startLng, updated.onTheWayAt
+      ).catch(() => console.warn("Initial trip location unavailable"));
     }
 
     // Notify user with ETA only.
@@ -1330,18 +1338,6 @@ const CUSTOMER_FAULT_ISSUE_TYPES = ["CUSTOMER_NOT_AVAILABLE", "CUSTOMER_ASKED_LA
 // verification feature flag.
 const CUSTOMER_PARTNER_FIELDS = "name phone rating selfieUrl selfieVerificationStatus";
 
-// Booking statuses during which a customer may fetch the assigned partner's
-// live GPS. Anything terminal (COMPLETED / CANCELLED) or pre-assignment is
-// excluded so partner location can't be tracked outside an active job.
-const LIVE_LOCATION_TRACKABLE_STATUSES = new Set([
-  "ASSIGNED",
-  "CONFIRMED",
-  "PARTNER_ACCEPTED",
-  "ON_THE_WAY",
-  "ARRIVED",
-  "IN_PROGRESS",
-]);
-
 // Only expose the selfie to the customer once the admin has verified it — they
 // should never match against an unverified/rejected photo. Mutates the lean
 // partner object in place (blanks the URL; keeps the status for the UI badge).
@@ -1353,6 +1349,7 @@ function gateSelfieForCustomer(p) {
 }
 
 function gateBookingSelfies(booking) {
+  require("../utils/customerPrivacy").limitVisitDetails(booking, buildDateTime);
   if (!booking) return booking;
   if (booking.partner) gateSelfieForCustomer(booking.partner);
   if (Array.isArray(booking.additionalPartners)) {
@@ -1847,6 +1844,20 @@ exports.completeBooking = async (req, res) => {
       return res.status(400).json({ message: "Booking not in progress" });
     }
 
+    // Freeze new quotes before any team wallet credit. Pin the settlement snapshot
+    // so a concurrent quote or payment forces a fresh calculation.
+    const frozen = await Booking.updateOne({
+      _id: bookingId, status: "IN_PROGRESS",
+      estimateStatus: booking.estimateStatus === "none" ? { $in: [null, "none"] } : booking.estimateStatus,
+      $or: [{ partner: partnerId }, { additionalPartners: partnerId }],
+      $nor: [
+        { estimateStatus: "pending" },
+        { estimateStatus: "approved", "estimatePayment.status": { $ne: "PAID" } },
+      ],
+    }, { $set: { estimateClosed: true } });
+    if (!frozen.matchedCount || (booking.estimateStatus === "approved" && booking.estimatePayment?.status !== "PAID")) {
+      return res.status(409).json({ code: "ESTIMATE_UNRESOLVED", message: "Refresh the job. Wait for payment or remove unpaid extras before completing." });
+    }
     const partner = booking.partner;
     const settlement = await calculatePartnerSettlement(booking, partner);
 
@@ -2089,9 +2100,8 @@ exports.completeBooking = async (req, res) => {
    emergency.
 ======================= */
 const {
-  PARTNER_DAILY_CANCEL_LIMIT,
-  PARTNER_WEEKLY_CANCEL_LIMIT,
-  FREE_RELEASE_MIN_HOURS,
+  getPartnerCancelRules,
+  chargePartnerCancelPenalty,
   checkStrikeAllowance,
   recordPartnerStrike,
   isFreeEarlyRelease,
@@ -2100,12 +2110,24 @@ const {
   removeTeamMemberFromBooking,
 } = require("../services/partnerLifecycle.service");
 
-function freeReleaseMessage(partnerAfter, now) {
+function freeReleaseMessage(partnerAfter, now, rules) {
   return (
-    `Job released with no strike — it was ${FREE_RELEASE_MIN_HOURS}+ hours before the start. ` +
-    `Free releases left this week: ${freeReleasesLeft(partnerAfter, now)}.`
+    `Job released with no strike — it was ${rules.freeReleaseMinHours}+ hours before the start. ` +
+    `Free releases left this week: ${freeReleasesLeft(partnerAfter, now, rules)}.`
   );
 }
+
+// "You can only cancel 1 job per day." / the weekly one — from the admin's limits.
+const dailyCancelLimitMessage = (rules) =>
+  `You can only cancel ${rules.dailyLimit} job${rules.dailyLimit === 1 ? "" : "s"} per day. Try again tomorrow.`;
+const weeklyCancelLimitMessage = (rules) =>
+  `Weekly cancel limit reached (${rules.weeklyLimit} per week). New jobs are paused.`;
+
+// The sentence added to a partner's cancel response when a penalty was taken.
+const cancelPenaltyNote = (p) =>
+  p && p.penalty > 0
+    ? ` A ₹${p.penalty} cancellation penalty was ${p.outstanding > 0 ? (p.collected > 0 ? `taken from your wallet (₹${p.collected}); ₹${p.outstanding} is still owed` : "recorded against your wallet") : "taken from your wallet"}.`
+    : "";
 
 const PARTNER_CANCEL_REASONS = [
   "Emergency / personal issue",
@@ -2156,11 +2178,13 @@ exports.cancelBooking = async (req, res) => {
     }
 
     const now = new Date();
+    // The admin's limits and penalty (Admin → Cancellations).
+    const rules = await getPartnerCancelRules();
 
-    // Free early release: giving the job back FREE_RELEASE_MIN_HOURS+ before
+    // Free early release: giving the job back rules.freeReleaseMinHours+ before
     // its start (before setting off) costs no strike and skips the daily/weekly
     // limits — capped per week (partnerLifecycle.isFreeEarlyRelease).
-    const freeRelease = isFreeEarlyRelease(partner, booking, now);
+    const freeRelease = isFreeEarlyRelease(partner, booking, now, rules);
 
     /* =====================
        ADDITIONAL TEAM MEMBER → REMOVE ONLY THEM
@@ -2172,15 +2196,15 @@ exports.cancelBooking = async (req, res) => {
     ===================== */
     if (!isPrimary) {
       if (!freeRelease) {
-        const { dailyExceeded, weeklyExceeded } = checkStrikeAllowance(partner, now);
+        const { dailyExceeded, weeklyExceeded } = checkStrikeAllowance(partner, now, rules);
         if (dailyExceeded) {
           return res.status(400).json({
-            message: `You can only cancel ${PARTNER_DAILY_CANCEL_LIMIT} job per day. Try again tomorrow.`,
+            message: dailyCancelLimitMessage(rules),
           });
         }
         if (weeklyExceeded) {
           return res.status(400).json({
-            message: `Weekly cancel limit reached (${PARTNER_WEEKLY_CANCEL_LIMIT} per week). New jobs are paused.`,
+            message: weeklyCancelLimitMessage(rules),
           });
         }
       }
@@ -2198,16 +2222,26 @@ exports.cancelBooking = async (req, res) => {
         return res.json({
           success: true,
           freeRelease: true,
-          message: freeReleaseMessage(after, now),
+          message: freeReleaseMessage(after, now, rules),
           weeklyCancelCount: partner.weeklyCancelCount,
         });
       }
 
-      const struck = await recordPartnerStrike(partner._id, { now });
+      const struck = await recordPartnerStrike(partner._id, { now, rules });
+      const memberPenalty = await chargePartnerCancelPenalty({ partnerId: partner._id, booking, now, rules });
       return res.json({
         success: true,
-        message: "You have been removed from this booking. Our team will arrange a replacement if needed.",
+        message:
+          "You have been removed from this booking. Our team will arrange a replacement if needed." +
+          cancelPenaltyNote(memberPenalty),
         weeklyCancelCount: struck?.weeklyCancelCount ?? partner.weeklyCancelCount,
+        ...(memberPenalty.penalty > 0
+          ? {
+              penalty: memberPenalty.penalty,
+              penaltyCollected: memberPenalty.collected,
+              penaltyOutstanding: memberPenalty.outstanding,
+            }
+          : {}),
       });
     }
 
@@ -2255,6 +2289,7 @@ exports.cancelBooking = async (req, res) => {
     // Default no-op (customer-fault ARRIVED path); redefined for voluntary cancels.
     let commitCancelStrike = async () => {};
     let partnerAfterFreeRelease = null;
+    let cancelPenalty = null; // the admin's cancel penalty, when this cancel carries one
 
     if (!isCustomerFaultArrivedCancel && freeRelease) {
       // Free early release — counted, but no strike and no limit checks.
@@ -2263,20 +2298,22 @@ exports.cancelBooking = async (req, res) => {
         await syncPartnerOperationalState(partner._id);
       };
     } else if (!isCustomerFaultArrivedCancel) {
-      const { dailyExceeded, weeklyExceeded } = checkStrikeAllowance(partner, now);
+      const { dailyExceeded, weeklyExceeded } = checkStrikeAllowance(partner, now, rules);
       if (dailyExceeded) {
         return res.status(400).json({
-          message: `You can only cancel ${PARTNER_DAILY_CANCEL_LIMIT} job per day. Try again tomorrow.`,
+          message: dailyCancelLimitMessage(rules),
         });
       }
       if (weeklyExceeded) {
         return res.status(400).json({
-          message: `Weekly cancel limit reached (${PARTNER_WEEKLY_CANCEL_LIMIT} per week). New jobs are paused.`,
+          message: weeklyCancelLimitMessage(rules),
         });
       }
 
       commitCancelStrike = async () => {
-        const updated = await recordPartnerStrike(partner._id, { now });
+        const updated = await recordPartnerStrike(partner._id, { now, rules });
+        // The admin's penalty (if any) comes with the strike, once the cancel is real.
+        cancelPenalty = await chargePartnerCancelPenalty({ partnerId: partner._id, booking, now, rules });
         if (updated) {
           // Mirror the committed values onto the in-memory doc for the response below.
           partner.weeklyCancelCount = updated.weeklyCancelCount;
@@ -2316,6 +2353,15 @@ exports.cancelBooking = async (req, res) => {
           message: "Booking state changed during cancellation — please refresh",
         });
       }
+
+      // The customer sent the partner away at the door: the partner gets their
+      // share of the fee we keep (all of it, nothing is refunded).
+      await payPartnerCancellationShare({
+        booking,
+        statusAtCancel: "ARRIVED",
+        refundAmount: 0,
+        partnerId: partner._id,
+      });
 
       await releaseSlotCapacityByBookingId(booking._id, { releaseReason: "partner_arrived_cancel" });
       await syncPartnerOperationalState(partner._id);
@@ -2495,11 +2541,19 @@ exports.cancelBooking = async (req, res) => {
 
     res.json({
       success: true,
-      message: partnerAfterFreeRelease
-        ? freeReleaseMessage(partnerAfterFreeRelease, now)
-        : "Booking cancelled and reassigned",
+      message:
+        (partnerAfterFreeRelease
+          ? freeReleaseMessage(partnerAfterFreeRelease, now, rules)
+          : "Booking cancelled and reassigned") + cancelPenaltyNote(cancelPenalty),
       freeRelease: Boolean(partnerAfterFreeRelease),
       weeklyCancelCount: partner.weeklyCancelCount,
+      ...(cancelPenalty && cancelPenalty.penalty > 0
+        ? {
+            penalty: cancelPenalty.penalty,
+            penaltyCollected: cancelPenalty.collected,
+            penaltyOutstanding: cancelPenalty.outstanding,
+          }
+        : {}),
     });
   } catch (error) {
     console.error("Cancel error:", error);
@@ -2566,6 +2620,96 @@ function calculateRefund(totalAmount, hoursToService, tiers) {
   return { percent: 0, amount: 0 };
 }
 
+/**
+ * What a customer would get right now for cancelling a booking, in the order the
+ * server decides it: partner arrived → nothing; our failure → everything; free
+ * window → everything; otherwise the refund tier. `tierBased` marks the last
+ * case, the only one where taking credits instead of cash can be offered.
+ */
+function resolveUserCancelRefund(booking, scheduledStart) {
+  const hoursToService = (scheduledStart.getTime() - Date.now()) / (1000 * 60 * 60);
+
+  let refund = { percent: 100, amount: 0 };
+  let graceApplied = false;
+  let tierBased = false;
+  if (booking.payment?.status === "PAID") {
+    if (booking.status === "ARRIVED") {
+      // The professional has already reached the customer's location. Cancelling
+      // now forfeits the fee REGARDLESS of the clock — a partner who arrives early
+      // would otherwise land in a positive-hours refund tier and get money back
+      // despite being at the door. The customer apps' "Cancel (No Refund)" prompt
+      // promises exactly this, so enforce it by status, not by hoursToService.
+      refund = { percent: 0, amount: 0 };
+    } else if (["NEEDS_RESCHEDULING", "NO_PARTNER_AVAILABLE"].includes(booking.status)) {
+      // Our failure, not theirs: the partner couldn't make the scheduled time,
+      // or we never found one. Cancelling gets a FULL refund with no
+      // late-cancellation penalty, even if the slot time has already passed
+      // (hoursToService < 0).
+      refund = { percent: 100, amount: Number(booking.totalAmount || 0) };
+    } else if (isFreeCancelActive(booking, Date.now(), scheduledStart)) {
+      // Free-cancel window (fixed at creation; closes early once the
+      // professional sets off when freeCancelEndsOnPartnerDeparture).
+      // Inside it the customer gets 100% back regardless of tier.
+      refund = { percent: 100, amount: Number(booking.totalAmount || 0) };
+      // Only a cancel the window actually saved counts against the customer's
+      // free-cancel limit. Far-ahead bookings are already 100% refundable by
+      // the tiers, so cancelling those inside the window costs them nothing.
+      const tierOnly = calculateRefund(
+        Number(booking.totalAmount || 0),
+        hoursToService,
+        booking.cancellationTiersSnapshot
+      );
+      graceApplied = tierOnly.percent < 100;
+    } else {
+      refund = calculateRefund(
+        Number(booking.totalAmount || 0),
+        hoursToService,
+        booking.cancellationTiersSnapshot
+      );
+      tierBased = true;
+    }
+  }
+  return { refund, graceApplied, tierBased, hoursToService };
+}
+
+// What cancelling would give right now, so the app can show the exact choice
+// (cash, or credits when the admin offers a bonus) before the customer commits.
+exports.getCancelQuote = async (req, res) => {
+  try {
+    const booking = await Booking.findById(req.params.bookingId);
+    if (!booking) return res.status(404).json({ message: "Booking not found" });
+    if (booking.user.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: "Unauthorized" });
+    }
+    if (["IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(booking.status)) {
+      return res.status(400).json({ message: `Cannot cancel from status ${booking.status}` });
+    }
+
+    const scheduledStart = booking.scheduledStartAt
+      ? new Date(booking.scheduledStartAt)
+      : buildDateTime(booking.scheduledDate, booking.scheduledTime);
+    const { refund, graceApplied, tierBased } = resolveUserCancelRefund(booking, scheduledStart);
+    const total = Number(booking.totalAmount || 0);
+    const offer = tierBased
+      ? await getCreditRefundOffer({ userId: req.user._id, totalAmount: total, tierPercent: refund.percent })
+      : null;
+
+    return res.json({
+      success: true,
+      paid: booking.payment?.status === "PAID",
+      free: refund.percent >= 100,
+      freeWindow: graceApplied,
+      cash: { percent: refund.percent, amount: refund.amount },
+      credits: offer
+        ? { percent: offer.percent, amount: offer.amount, bonusPercent: offer.bonusPercent, expiryDays: offer.expiryDays }
+        : null,
+    });
+  } catch (error) {
+    console.error("getCancelQuote error:", error);
+    return res.status(500).json({ message: "Could not work out the refund" });
+  }
+};
+
 exports.cancelBookingByUser = async (req, res) => {
   try {
     const { bookingId } = req.params;
@@ -2588,37 +2732,24 @@ exports.cancelBookingByUser = async (req, res) => {
     const scheduledStart = booking.scheduledStartAt
       ? new Date(booking.scheduledStartAt)
       : buildDateTime(booking.scheduledDate, booking.scheduledTime);
-    const hoursToService = (scheduledStart.getTime() - Date.now()) / (1000 * 60 * 60);
+    const resolved = resolveUserCancelRefund(booking, scheduledStart);
+    let refund = resolved.refund;
+    const graceApplied = resolved.graceApplied;
 
-    let refund = { percent: 100, amount: 0 };
-    let graceApplied = false;
-    if (booking.payment?.status === "PAID") {
-      if (booking.status === "ARRIVED") {
-        // The professional has already reached the customer's location. Cancelling
-        // now forfeits the fee REGARDLESS of the clock — a partner who arrives early
-        // would otherwise land in a positive-hours refund tier and get money back
-        // despite being at the door. The customer apps' "Cancel (No Refund)" prompt
-        // promises exactly this, so enforce it by status, not by hoursToService.
-        refund = { percent: 0, amount: 0 };
-      } else if (["NEEDS_RESCHEDULING", "NO_PARTNER_AVAILABLE"].includes(booking.status)) {
-        // Our failure, not theirs: the partner couldn't make the scheduled time,
-        // or we never found one. Cancelling gets a FULL refund with no
-        // late-cancellation penalty, even if the slot time has already passed
-        // (hoursToService < 0).
-        refund = { percent: 100, amount: Number(booking.totalAmount || 0) };
-      } else if (isFreeCancelActive(booking)) {
-        // Free-cancel window (fixed at creation; closes early once the
-        // professional sets off when freeCancelEndsOnPartnerDeparture).
-        // Inside it the customer gets 100% back regardless of tier.
-        refund = { percent: 100, amount: Number(booking.totalAmount || 0) };
-        graceApplied = true;
-      } else {
-        refund = calculateRefund(
-          Number(booking.totalAmount || 0),
-          hoursToService,
-          booking.cancellationTiersSnapshot
-        );
+    // A late cancel can be taken as QuickQare credits instead of cash: the
+    // refund share plus the admin's bonus. Only offered where a normal tier
+    // refund applies (never for free-window, arrived, or our-fault cancels).
+    let creditChoice = null;
+    if (resolved.tierBased && String(req.body?.refundAs || "") === "credits") {
+      creditChoice = await getCreditRefundOffer({
+        userId: req.user._id,
+        totalAmount: Number(booking.totalAmount || 0),
+        tierPercent: refund.percent,
+      });
+      if (!creditChoice) {
+        return res.status(400).json({ message: "Credits are not available for this cancellation. Please choose a refund." });
       }
+      refund = { percent: refund.percent, amount: 0 };
     }
 
     // ATOMIC STATE TRANSITION: Prevents race condition where partner completes 
@@ -2634,6 +2765,16 @@ exports.cancelBookingByUser = async (req, res) => {
           refundAmount: refund.amount,
           refundStatus: refund.amount > 0 ? "PENDING" : "NONE",
           cancelledInFreeWindow: graceApplied,
+          ...(creditChoice
+            ? {
+                refundCredits: {
+                  amount: creditChoice.amount,
+                  baseAmount: creditChoice.baseAmount,
+                  percent: creditChoice.percent,
+                  issuedAt: null,
+                },
+              }
+            : {}),
         }
       },
       { new: true }
@@ -2656,6 +2797,26 @@ exports.cancelBookingByUser = async (req, res) => {
         if (auto.status === "processed") updatedBooking.refundStatus = "PROCESSED";
       } catch (refundErr) {
         console.error(`[refund] Auto-refund failed for booking ${booking._id}:`, refundErr.message);
+      }
+    }
+
+    // A late cancel costs the partner their time: share the fee we keep with
+    // them (admin: Cancellations). Never fails the cancellation.
+    // (Credits taken instead of cash count as the refund the customer would
+    // have had, so the money we keep — and the partner's share — is unchanged.)
+    await payPartnerCancellationShare({
+      booking,
+      statusAtCancel: booking.status,
+      refundAmount: refund.amount + (creditChoice?.baseAmount || 0),
+    });
+
+    // Credits instead of cash: put them in the wallet now. A failure here is
+    // retried on the customer's next wallet read (issuePendingCancellationCredits).
+    if (creditChoice) {
+      try {
+        await issueCancellationCredits(booking._id);
+      } catch (creditErr) {
+        console.error(`[cancel] Credits not issued yet for booking ${booking._id}:`, creditErr.message);
       }
     }
 
@@ -2721,8 +2882,9 @@ exports.cancelBookingByUser = async (req, res) => {
         percent: refund.percent,
         amount: refund.amount,
         status: updatedBooking.refundStatus,
+        ...(creditChoice ? { credits: { amount: creditChoice.amount, percent: creditChoice.percent } } : {}),
       },
-      cancellationFee: Number(booking.totalAmount || 0) - refund.amount,
+      cancellationFee: Number(booking.totalAmount || 0) - refund.amount - (creditChoice?.baseAmount || 0),
     });
   } catch (error) {
     console.error("cancelBookingByUser error:", error);
@@ -2737,8 +2899,7 @@ exports.getPartnerLiveLocation = async (req, res) => {
   try {
     const { bookingId } = req.params;
     const booking = await Booking.findById(bookingId)
-      .populate("partner", "location currentPincode currentAddress lastLocationAt isOnline")
-      .select("user partner status pincode location");
+      .select("user partner additionalPartners status onTheWayAt pincode location");
 
     if (!booking) {
       return res.status(404).json({
@@ -2754,45 +2915,17 @@ exports.getPartnerLiveLocation = async (req, res) => {
       });
     }
 
-    // Live location is only meaningful while a partner is actively assigned and
-    // heading to / working the job. Without this gate the partner reference
-    // persists on COMPLETED / CANCELLED bookings, so a past customer could poll
-    // this endpoint forever and keep receiving the partner's real-time GPS —
-    // effectively surveilling a gig worker they once booked. Terminal and
-    // pre-assignment statuses return no coordinates.
-    if (!LIVE_LOCATION_TRACKABLE_STATUSES.has(booking.status)) {
-      return res.json({
-        success: true,
-        hasPartner: false,
-        trackingAvailable: false,
-        message: "Live tracking is not available for this booking",
-      });
+    const partnerLocation = await require("../services/tripLocation").currentTripPoint(booking);
+    if (!partnerLocation) {
+      return res.json({ success: true, hasPartner: false, trackingAvailable: false });
     }
-
-    if (!booking.partner) {
-      return res.json({
-        success: true,
-        hasPartner: false,
-        message: "Partner not assigned yet",
-      });
-    }
-
-    const coordinates = Array.isArray(booking.partner.location?.coordinates)
-      ? booking.partner.location.coordinates
-      : [null, null];
 
     return res.json({
       success: true,
       hasPartner: true,
+      trackingAvailable: true,
       bookingStatus: booking.status,
-      partnerLocation: {
-        latitude: Number(coordinates[1]) || null,
-        longitude: Number(coordinates[0]) || null,
-        pincode: booking.partner.currentPincode || "",
-        address: booking.partner.currentAddress || "",
-        isOnline: Boolean(booking.partner.isOnline),
-        updatedAt: booking.partner.lastLocationAt || null,
-      },
+      partnerLocation,
       customerLocation: {
         latitude: Number(booking.location?.coordinates?.[1]) || null,
         longitude: Number(booking.location?.coordinates?.[0]) || null,
@@ -2905,7 +3038,7 @@ exports.getEstimate = async (req, res) => {
     const booking = await Booking.findOne({
       _id: req.params.bookingId,
       user: req.user._id,
-    }).select("estimateItems estimateTotal estimateStatus estimateSubmittedAt estimatePayment primaryService serviceId services.serviceId");
+    }).select("estimateVersion estimateItems estimateTotal estimateStatus estimateSubmittedAt estimatePayment primaryService serviceId services.serviceId");
 
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
     if (booking.estimateStatus === "none" || !booking.estimateItems?.length) {
@@ -2929,6 +3062,7 @@ exports.getEstimate = async (req, res) => {
         platformFeeAmount: estimatePricing.platformFeeAmount,
         gstAmount: estimatePricing.gstAmount,
         totalAmount: estimatePricing.totalAmount,
+        version: booking.estimateVersion || 1,
         status: booking.estimateStatus,
         submittedAt: booking.estimateSubmittedAt,
         // NONE = not yet paid (or pre-feature booking); PENDING/PAID/FAILED
@@ -2959,6 +3093,9 @@ exports.respondToEstimate = async (req, res) => {
     });
 
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found" });
+    if (req.body.version !== undefined && req.body.version !== (booking.estimateVersion || 1)) {
+      return res.status(409).json({ success: false, message: "Estimate changed. Refresh the quote." });
+    }
     if (booking.estimateStatus !== "pending") {
       return res.status(409).json({ success: false, message: "Estimate already responded to or not pending" });
     }
@@ -2970,7 +3107,7 @@ exports.respondToEstimate = async (req, res) => {
     // lifecycle write on the same in-progress booking.
     const now = new Date();
     const updated = await Booking.findOneAndUpdate(
-      { _id: req.params.bookingId, user: req.user._id, estimateStatus: "pending" },
+      { _id: req.params.bookingId, user: req.user._id, estimateStatus: "pending", estimateSubmittedAt: booking.estimateSubmittedAt, status: { $nin: ["CANCELLED", "COMPLETED"] } },
       {
         $set: {
           estimateStatus: approved ? "approved" : "rejected",
@@ -2985,17 +3122,18 @@ exports.respondToEstimate = async (req, res) => {
     }
 
     // Notify the partner in real time
-    if (global.io && updated.partner) {
-      global.io.to(`partner_${updated.partner}`).emit("estimate_response", {
-        bookingId: updated._id.toString(),
-        approved,
-      });
+    if (global.io) {
+      for (const id of new Set([updated.partner, ...(updated.additionalPartners || [])].filter(Boolean).map(String))) {
+        global.io.to("partner_" + id).emit("estimate_response", {
+          bookingId: updated._id.toString(), version: updated.estimateVersion || 1, approved,
+        });
+      }
     }
 
     return res.json({
       success: true,
       message: approved
-        ? "Estimate approved. Your technician will proceed with the work."
+        ? "Estimate approved. Pay before the technician starts the extra work."
         : "Estimate rejected. Your technician has been notified.",
     });
   } catch (err) {
@@ -3096,7 +3234,7 @@ exports.createEstimateOrder = async (req, res) => {
     // partner lifecycle writes, and an unguarded one could reset an estimate
     // the webhook marked PAID in the meantime back to PENDING.
     const saved = await Booking.updateOne(
-      { _id: booking._id, "estimatePayment.status": { $ne: "PAID" } },
+      { _id: booking._id, status: "IN_PROGRESS", estimateStatus: "approved", "estimatePayment.status": { $ne: "PAID" } },
       {
         $set: {
           estimatePayment: {
@@ -3114,7 +3252,7 @@ exports.createEstimateOrder = async (req, res) => {
       }
     );
     if (!saved.matchedCount) {
-      return res.status(400).json({ success: false, message: "Estimate already paid" });
+      return res.status(409).json({ success: false, message: "Estimate changed. Refresh the booking." });
     }
 
     return res.json({

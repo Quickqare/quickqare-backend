@@ -1,3 +1,5 @@
+const REFUND_LEASE_MS = 5 * 60 * 1000;
+const { decimalInput } = require("../utils/decimalInput");
 const Booking = require("../../models/Booking");
 const Refund = require("../models/Refund");
 const BookingTimeline = require("../models/BookingTimeline");
@@ -81,8 +83,14 @@ const refused = (status, code, message) => ({ error: { status, code, message } }
  * Resolves to { refund, booking }, or { error: { status, code, message } }
  * when the amount is refused — nothing is written in that case.
  */
-async function recordRefundOwed({ bookingId, amountInr, reason, adminId }) {
-  const amount = round2(amountInr);
+async function recordRefundOwed(input) {
+  // A caller resolving a complaint or dispute owns the outer transaction.
+  if (input.session) return appendRefund(input);
+  return Booking.db.transaction((session) => appendRefund({ ...input, session }));
+}
+
+async function appendRefund({ bookingId, amountInr, reason, adminId, expectedRefundTotalInr, session }) {
+  const amount = decimalInput(amountInr);
   const why = String(reason || "").trim();
   if (!Number.isFinite(amount) || amount < 1) {
     return refused(400, "VALIDATION_ERROR", "Refund amount must be at least ₹1");
@@ -91,13 +99,18 @@ async function recordRefundOwed({ bookingId, amountInr, reason, adminId }) {
     return refused(400, "VALIDATION_ERROR", "A reason is required for a refund");
   }
 
-  const booking = await Booking.findById(bookingId)
+  const booking = await Booking.findById(bookingId).session(session)
     .select("totalAmount payment.status estimatePayment.status estimatePayment.totalAmount refundAmount refundStatus")
     .lean();
   if (!booking) return refused(404, "NOT_FOUND", "Booking not found");
 
   const paid = round2(amountPaid(booking));
   const onRecord = round2(refundOnRecord(booking));
+  // The panel sends the cumulative amount it reviewed. A replay, including a
+  // transaction retry after a write conflict, must not add that amount twice.
+  if (expectedRefundTotalInr !== undefined && decimalInput(expectedRefundTotalInr) !== onRecord) {
+    return refused(409, "REFUND_CONFLICT", "Refund total changed. Reload this booking and check its history.");
+  }
   if (paid <= 0) {
     return refused(400, "BOOKING_NOT_PAID", "This booking has no captured payment, so there is nothing to refund");
   }
@@ -128,7 +141,7 @@ async function recordRefundOwed({ bookingId, amountInr, reason, adminId }) {
         },
       },
     ],
-    { new: true }
+    { new: true, session }
   )
     .select("_id user refundAmount refundedAmount refundStatus")
     .lean();
@@ -136,33 +149,21 @@ async function recordRefundOwed({ bookingId, amountInr, reason, adminId }) {
     return refused(409, "REFUND_CONFLICT", "Another refund was recorded for this booking just now. Reload and try again");
   }
 
-  const refund = await Refund.create({
+  const [refund] = await Refund.create([{
     bookingId,
     amountInr: amount,
     reason: why,
     status: "REQUESTED",
     requestedByAdminId: adminId,
     refundTotalAfterInr: round2(updated.refundAmount),
-  });
+  }], { session });
 
-  // A payout that finished between the booking write above and this record
-  // may already have paid it (it covered the new total). Close it now instead
-  // of leaving a paid refund looking unpaid.
-  const now = await Booking.findById(bookingId).select("refundStatus refundAmount refundedAmount").lean();
-  const paidBack = now?.refundStatus === "PROCESSED" ? Number(now.refundAmount || 0) : Number(now?.refundedAmount || 0);
-  if (paidBack + 0.005 >= round2(updated.refundAmount)) {
-    await Refund.updateOne(
-      { _id: refund._id, status: "REQUESTED" },
-      { $set: { status: "COMPLETED", processedAt: new Date() } }
-    );
-    refund.status = "COMPLETED";
-  }
-  await BookingTimeline.create({
+  await BookingTimeline.create([{
     bookingId,
     eventType: "REFUND_REQUESTED",
     payload: JSON.stringify({ refundId: refund._id, amountInr: amount }),
     createdByAdminId: adminId,
-  });
+  }], { session });
 
   return { refund, booking: updated };
 }
@@ -188,15 +189,31 @@ async function closeRefundRecordsCoveredBy(bookingId, coveredTotalInr, coveredAt
   );
 }
 
+// Used in the atomic claim for both manual and provider-backed payments.
+function reviewedBalance(reviewed) {
+  if (!reviewed) return {};
+  return {
+    $expr: {
+      $and: [
+        { $eq: [{ $round: ["$refundAmount", 2] }, round2(reviewed.amount + reviewed.paidBack)] },
+        { $eq: [{ $round: [{ $ifNull: ["$refundedAmount", 0] }, 2] }, reviewed.paidBack] },
+      ],
+    },
+  };
+}
+
 /**
  * Mark everything a booking still owes as paid back.
  * Claim-first: only the call that flips PENDING → PROCESSED wins, so a double
  * click or two admins can't both record it. Resolves to null when the booking
  * has no pending refund.
  */
-async function settleRefund({ bookingId, referenceId, adminId }) {
+async function settleRefund({ bookingId, referenceId, adminId, reviewed }) {
   const before = await Booking.findOneAndUpdate(
-    { _id: bookingId, refundStatus: "PENDING" },
+    {
+      _id: bookingId, refundStatus: "PENDING", ...reviewedBalance(reviewed),
+      $or: [{ refundProcessingAt: null }, { refundProcessingAt: { $lt: new Date(Date.now() - REFUND_LEASE_MS) } }],
+    },
     [
       {
         $set: {
@@ -234,4 +251,4 @@ async function settleRefund({ bookingId, referenceId, adminId }) {
   };
 }
 
-module.exports = { REFUND_ALL_PAID, recordRefundOwed, settleRefund, closeRefundRecordsCoveredBy, round2 };
+module.exports = { REFUND_LEASE_MS, reviewedBalance, REFUND_ALL_PAID, recordRefundOwed, settleRefund, closeRefundRecordsCoveredBy, round2 };

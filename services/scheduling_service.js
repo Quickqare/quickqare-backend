@@ -1772,6 +1772,10 @@ async function findEligiblePartnersForBooking(booking, pincodes = [], opts = {})
     query.isAvailable = { $ne: false };
   }
 
+  if (settings?.partnerSelfieRequired) {
+    query.selfieVerificationStatus = "APPROVED";
+    query.selfieUrl = { $type: "string", $regex: /\S/ };
+  }
   if (settings?.partnerVerificationRequired) {
     query.verificationStatus = "VERIFIED";
   }

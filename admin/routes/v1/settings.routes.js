@@ -77,37 +77,14 @@ router.patch("/settings", manageSettings, audit("admin.settings.update"), async 
       }
     }
 
-    // Pricing (platform fee + tax). Clamped to sane ranges.
-    if (req.body.pricing !== undefined && typeof req.body.pricing === "object") {
-      const p = req.body.pricing;
-      const clampPct = (v) => Math.max(0, Math.min(100, Number(v) || 0));
-      const clampFlat = (v) => Math.max(0, Number(v) || 0);
-      if (p.platformFeePercent !== undefined) settings.pricing.platformFeePercent = clampPct(p.platformFeePercent);
-      if (p.platformFeeFlatInr !== undefined) settings.pricing.platformFeeFlatInr = clampFlat(p.platformFeeFlatInr);
-      if (p.taxPercent         !== undefined) settings.pricing.taxPercent         = clampPct(p.taxPercent);
-    }
+    // Default platform fee and GST live on the Fees & Taxes page:
+    // PATCH /fees/defaults (fees.routes.js).
 
-    // Customer credits: the share of a bill they may pay for. 0 = can't be
-    // spent; capped at 90 so every booking still has something to pay. A blank
-    // or non-numeric value is ignored rather than read as 0.
-    const maxPercent = req.body.wallet?.maxPercentPerBooking;
-    if (maxPercent !== undefined && maxPercent !== null && maxPercent !== "" && Number.isFinite(Number(maxPercent))) {
-      settings.wallet.maxPercentPerBooking = Math.max(0, Math.min(90, Math.round(Number(maxPercent))));
-    }
+    // Customer credit rules (share of a bill, expiry, sign-up bonus) live on the
+    // Customer Credits page: PATCH /credits/rules (credits.routes.js).
 
-    // Cancellation (flat partner penalty for cancelling after arriving). ≥ 0.
-    if (req.body.cancellation !== undefined && typeof req.body.cancellation === "object") {
-      const c = req.body.cancellation;
-      if (c.arrivedCancelPenaltyInr !== undefined) {
-        settings.cancellation.arrivedCancelPenaltyInr = Math.max(0, Number(c.arrivedCancelPenaltyInr) || 0);
-      }
-      if (c.freeCancelLimit !== undefined) {
-        settings.cancellation.freeCancelLimit = Math.max(0, Math.min(100, Math.round(Number(c.freeCancelLimit) || 0)));
-      }
-      if (c.freeCancelLimitDays !== undefined) {
-        settings.cancellation.freeCancelLimitDays = Math.max(1, Math.min(365, Math.round(Number(c.freeCancelLimitDays) || 30)));
-      }
-    }
+    // Cancellation rules (free-cancel limit, partner penalty and share, customer
+    // reasons) live on the Cancellations page: PATCH /cancellations/rules.
 
     // Mehendi hand-package pricing. Per rule: tierPrices replaces the whole
     // array (₹, positive integers, max 10 tiers); overflowPerHand ≥ 0. Rules

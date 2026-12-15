@@ -222,3 +222,15 @@ test("rating the same booking twice is rejected and counted once", async () => {
   expect((await submit()).statusCode).toBe(400);
   expect(await summaryOf(Partner, partner._id)).toEqual({ rating: 2, totalReviews: 1 });
 });
+
+test("a burst of bookings keeps distinct public references of the same length", async () => {
+  const clock = jest.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    const bookings = await Promise.all(Array.from({ length: 64 }, () => completedBooking()));
+    const refs = bookings.map((booking) => booking.bookingNumber);
+    expect(new Set(refs).size).toBe(bookings.length);
+    for (const ref of refs) expect(ref).toMatch(/^QQ[0-9]{2}[A-Z0-9]{7}$/);
+  } finally {
+    clock.mockRestore();
+  }
+});

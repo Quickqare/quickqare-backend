@@ -1,3 +1,4 @@
+const { decimalInput } = require("../../utils/decimalInput");
 const express = require("express");
 const mongoose = require("mongoose");
 const CatalogItem = require("../../../models/CatalogItem");
@@ -24,7 +25,7 @@ router.get("/", async (req, res) => {
 router.post("/", audit("admin.catalog.create"), async (req, res) => {
   try {
     const name = String(req.body.name || "").trim();
-    const price = Number(req.body.priceInr);
+    const price = decimalInput(req.body.priceInr);
     if (!name) return fail(res, 400, "VALIDATION_ERROR", "name is required", null, { requestId: req.requestId });
     if (!Number.isFinite(price) || price < 0) return fail(res, 400, "VALIDATION_ERROR", "priceInr must be a non-negative number", null, { requestId: req.requestId });
 
@@ -51,7 +52,7 @@ router.patch("/:id", audit("admin.catalog.update"), async (req, res) => {
     const patch = {};
     if (typeof req.body.name === "string" && req.body.name.trim()) patch.name = req.body.name.trim();
     if (req.body.priceInr !== undefined) {
-      const p = Number(req.body.priceInr);
+      const p = decimalInput(req.body.priceInr);
       if (!Number.isFinite(p) || p < 0) return fail(res, 400, "VALIDATION_ERROR", "priceInr must be a non-negative number", null, { requestId: req.requestId });
       patch.priceInr = p;
     }

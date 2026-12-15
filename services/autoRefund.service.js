@@ -1,3 +1,4 @@
+const { reviewedBalance, closeRefundRecordsCoveredBy, REFUND_LEASE_MS: LEASE_MS } = require("../admin/services/refund.service");
 const Booking = require("../models/Booking");
 const Refund = require("../admin/models/Refund");
 const BookingTimeline = require("../admin/models/BookingTimeline");
@@ -34,7 +35,6 @@ const logger = require("../utils/logger");
  */
 
 const MAX_ATTEMPTS = 5;
-const LEASE_MS = 5 * 60 * 1000;
 const SWEEP_BATCH = 25;
 
 const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
@@ -85,7 +85,7 @@ async function releaseClaim(bookingId, error) {
  * Try to pay what a booking owes through Razorpay.
  * Resolves to { status, ... }: "processed" | "skipped" | "failed".
  */
-async function issueAutoRefund(bookingId, { adminId = null } = {}) {
+async function issueAutoRefund(bookingId, { adminId = null, reviewed } = {}) {
   if (isDisabled()) return { status: "skipped", reason: "disabled" };
   const razorpay = razorpayClient();
   if (!razorpay) return { status: "skipped", reason: "no_razorpay_keys" };
@@ -101,6 +101,7 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
     {
       _id: bookingId,
       refundStatus: "PENDING",
+      ...reviewedBalance(reviewed),
       "payment.razorpay_payment_id": { $nin: [null, ""] },
       "estimatePayment.status": { $ne: "PAID" },
       // An admin pressing Approve may retry past the automatic attempt limit.
@@ -146,6 +147,9 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
     const items = (existing?.items || []).filter((r) => r.status !== "failed");
     const alreadyPaise = items.reduce((sum, r) => sum + Number(r.amount || 0), 0);
     const sendPaise = targetPaise - alreadyPaise;
+    if (reviewed && sendPaise > toPaise(reviewed.amount)) {
+      throw new Error("Provider balance differs from the reviewed amount. Reconcile the earlier refund first.");
+    }
 
     let refundId;
     if (sendPaise > 0) {
@@ -206,7 +210,6 @@ async function issueAutoRefund(bookingId, { adminId = null } = {}) {
 
     // Close exactly the refund records this payout covered; a newer one stays
     // open with its amount still owed.
-    const { closeRefundRecordsCoveredBy } = require("../admin/services/refund.service");
     await closeRefundRecordsCoveredBy(bookingId, claimed.refundAmount, claimedAt);
     await BookingTimeline.create({
       bookingId,

@@ -269,9 +269,9 @@ const phoneMatchesVerified = (verifiedPhones, phone) => {
 const PROOF_PURPOSE = "phone-otp-verified";
 const PROOF_TTL_SECONDS = 10 * 60;
 
-const issuePhoneProof = (phone) =>
+const issuePhoneProof = (phone, action = "customer") =>
   jwt.sign(
-    { purpose: PROOF_PURPOSE, phone: toInternationalPhone(phone) },
+    { purpose: PROOF_PURPOSE, phone: toInternationalPhone(phone), action, jti: require("crypto").randomUUID() },
     process.env.JWT_SECRET,
     { expiresIn: PROOF_TTL_SECONDS }
   );
@@ -285,7 +285,9 @@ const readPhoneProof = (token) => {
   }
 };
 
-async function verifyAccessToken(accessToken) {
+// A unique insert consumes the proof across all backend instances. Mongo TTL
+// only handles cleanup. JWT verification enforces expiry on every request.
+async function verifyAccessToken(accessToken, action = "customer") {
   const token = String(accessToken || "").trim();
 
   if (!token) {
@@ -298,7 +300,24 @@ async function verifyAccessToken(accessToken) {
   // fall through to MSG91's verifyAccessToken below.
   const proof = readPhoneProof(token);
   if (proof) {
+    const invalid = () => Object.assign(new Error("Request a new code for this action."), { statusCode: 401 });
+    if (proof.action !== action || !proof.jti) throw invalid();
+    if (action !== "customer") {
+      const mongoose = require("mongoose");
+      const Used = mongoose.models.UsedPartnerProof || mongoose.model("UsedPartnerProof", new mongoose.Schema({
+        _id: String, expiresAt: { type: Date, expires: 0 },
+      }));
+      try {
+        await Used.create({ _id: proof.jti, expiresAt: new Date(proof.exp * 1000) });
+      } catch (error) {
+        if (error.code === 11000) throw invalid();
+        throw error;
+      }
+    }
     return { success: true, data: {}, verifiedPhones: [proof.phone] };
+  }
+  if (action !== "customer" && action !== "partner-login") {
+    throw Object.assign(new Error("Use the latest Partner app and request a fresh code."), { statusCode: 401 });
   }
 
   const { authKey } = getRequiredConfig();
@@ -338,6 +357,7 @@ async function verifyAccessToken(accessToken) {
 }
 
 module.exports = {
+  isReviewPhone,
   sendOtp,
   verifyOtp,
   issuePhoneProof,

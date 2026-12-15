@@ -1,3 +1,5 @@
+const { asSingleString, escapeRegex } = require("../admin/utils/common");
+const { decimalInput } = require("../admin/utils/decimalInput");
 const Complaint = require("../models/Complaint");
 const ComplaintTimeline = require("../models/ComplaintTimeline");
 const Booking = require("../models/Booking");
@@ -6,22 +8,56 @@ const { emitComplaintStatusUpdate } = require("../socket/emitters");
 const { sendPushNotification } = require("../services/pushNotification.service");
 const { recordRefundOwed } = require("../admin/services/refund.service");
 
+const orderSummary = {
+  path: "orderId",
+  select: "bookingNumber scheduledDate status totalAmount primaryService services.name serviceCategory serviceSubCategory",
+  populate: { path: "primaryService", select: "name" },
+};
+
+function serviceLabel(order) {
+  return order?.primaryService?.name || order?.services?.[0]?.name ||
+    order?.serviceSubCategory || order?.serviceCategory || "-";
+}
+
 /**
  * Get all complaints for admin
  */
 const getAllComplaints = async (req, res) => {
   try {
-    const { page = 1, limit = 10, status, issueType } = req.query;
-
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+    const direction = req.query.sort === "oldest" ? 1 : -1;
+    const status = asSingleString(req.query.status);
+    const issueType = asSingleString(req.query.issueType);
     const query = {};
     if (status) query.status = status;
     if (issueType) query.issueType = issueType;
 
+    // Search the full queue before counting and paging, including references
+    // stored on related records. Only select IDs for the matching records.
+    const term = (asSingleString(req.query.q) || "").trim();
+    if (term) {
+      const text = new RegExp(escapeRegex(term), "i");
+      const [people, services] = await Promise.all([
+        User.distinct("_id", { $or: [{ name: text }, { phone: text }] }),
+        require("../models/service.model").distinct("_id", { name: text }),
+      ]);
+      const orders = await Booking.distinct("_id", {
+        $or: [{ bookingNumber: term.toUpperCase() }, { primaryService: { $in: services } },
+          { "services.name": text }, { serviceCategory: text }],
+      });
+      query.$or = [
+        { userId: { $in: people } }, { orderId: { $in: orders } },
+        { description: text }, { issueType: new RegExp(escapeRegex(term.replace(/\s+/g, "_")), "i") },
+      ];
+      if (/^[a-f\d]{24}$/i.test(term)) query.$or.push({ _id: term }, { orderId: term });
+    }
+
     const complaints = await Complaint.find(query)
-      .populate({ path: "orderId", select: "scheduledDate status totalAmount serviceSubCategory", populate: { path: "primaryService", select: "name" } })
+      .populate(orderSummary)
       .populate("userId", "name phone")
-      .sort({ createdAt: -1 })
-      .limit(limit * 1)
+      .sort({ createdAt: direction, _id: direction })
+      .limit(limit)
       .skip((page - 1) * limit);
 
     const total = await Complaint.countDocuments(query);
@@ -40,7 +76,8 @@ const getAllComplaints = async (req, res) => {
           reServiceScheduled: c.reServiceScheduled,
           createdAt: c.createdAt,
           order: {
-            serviceName: c.orderId?.primaryService?.name || c.orderId?.serviceSubCategory || "—",
+            bookingNumber: c.orderId?.bookingNumber,
+            serviceName: serviceLabel(c.orderId),
             scheduledDate: c.orderId?.scheduledDate,
             status: c.orderId?.status,
             totalAmount: c.orderId?.totalAmount,
@@ -52,8 +89,8 @@ const getAllComplaints = async (req, res) => {
           },
         })),
         pagination: {
-          page: parseInt(page),
-          limit: parseInt(limit),
+          page,
+          limit,
           total,
           pages: Math.ceil(total / limit),
         }
@@ -76,7 +113,7 @@ const getComplaintDetailsAdmin = async (req, res) => {
     const { id } = req.params;
 
     const complaint = await Complaint.findById(id)
-      .populate("orderId", "scheduledDate status totalAmount primaryService")
+      .populate(orderSummary)
       .populate("userId", "name phone email");
 
     if (!complaint) {
@@ -107,7 +144,8 @@ const getComplaintDetailsAdmin = async (req, res) => {
         createdAt: complaint.createdAt,
         updatedAt: complaint.updatedAt,
         order: {
-          serviceName: complaint.orderId?.primaryService?.name || complaint.orderId?.serviceSubCategory || "—",
+          bookingNumber: complaint.orderId?.bookingNumber,
+          serviceName: serviceLabel(complaint.orderId),
           scheduledDate: complaint.orderId?.scheduledDate,
           status: complaint.orderId?.status,
           totalAmount: complaint.orderId?.totalAmount,
@@ -218,79 +256,44 @@ const addComplaintResolution = async (req, res) => {
     const { resolution, refundAmount, reServiceScheduled, adminNotes } = req.body;
     const adminId = req.adminUser.id;
 
-    const complaint = await Complaint.findById(id).populate("userId", "fcmToken");
-    if (!complaint) {
-      return res.status(404).json({
-        success: false,
-        message: "Complaint not found"
-      });
+    const refund = refundAmount === undefined || refundAmount === null || refundAmount === ""
+      ? 0 : decimalInput(refundAmount);
+    if (!Number.isFinite(refund) || (refund > 0 && refund < 1)) {
+      return res.status(400).json({ success: false, message: "Omit the refund or enter at least ₹1 with up to two decimals" });
     }
 
-    const previousStatus = complaint.status;
-
-    // A refund promised with a resolution is real money. It is recorded once,
-    // on the booking, capped at what the customer paid, and then waits in
-    // Payments → Customer Refunds for finance to pay. It used to be a number on
-    // the complaint and nothing else — the customer was told, nobody was paid.
-    const refund =
-      refundAmount === undefined || refundAmount === null || refundAmount === "" ? 0 : Number(refundAmount);
-    if (!Number.isFinite(refund) || refund < 0) {
-      return res.status(400).json({ success: false, message: "Refund amount must be zero or more" });
-    }
-    const alreadyPromised = Number(complaint.refundAmount || 0);
-    if (refund > 0 && alreadyPromised > 0 && refund !== alreadyPromised) {
-      return res.status(400).json({
-        success: false,
-        message: `A refund of ₹${alreadyPromised} is already recorded for this complaint`,
-      });
-    }
-    if (refund > 0 && alreadyPromised === 0) {
-      // Take the complaint's refund slot first, so a double click or two
-      // admins can't record the same refund twice.
-      const claimed = await Complaint.findOneAndUpdate(
-        { _id: id, refundAmount: { $in: [0, null] } },
-        { $set: { refundAmount: refund } }
-      );
-      if (!claimed) {
-        return res.status(409).json({
-          success: false,
-          message: "A refund was just recorded for this complaint. Reload and check it",
+    // Re-read on transaction retry. Notifications run only after commit.
+    const complaint = await Complaint.db.transaction(async (session) => {
+      const row = await Complaint.findById(id).session(session).populate("userId", "fcmToken");
+      if (!row) throw Object.assign(new Error("Complaint not found"), { refusalStatus: 404 });
+      const previousStatus = row.status;
+      const alreadyPromised = Number(row.refundAmount || 0);
+      if (refund > 0 && alreadyPromised > 0 && refund !== alreadyPromised) {
+        throw Object.assign(new Error(`A refund of ₹${alreadyPromised} is already recorded for this complaint`), { refusalStatus: 400 });
+      }
+      if (refund > 0 && !alreadyPromised) {
+        const recorded = await recordRefundOwed({
+          bookingId: row.orderId, amountInr: refund, adminId, session,
+          reason: `Complaint: ${String(resolution || row.resolution || "resolved").trim().slice(0, 200)}`,
         });
+        if (recorded.error) {
+          throw Object.assign(new Error(recorded.error.message), { refusalStatus: recorded.error.status });
+        }
+        row.refundAmount = refund;
       }
-      const recorded = await recordRefundOwed({
-        bookingId: complaint.orderId,
-        amountInr: refund,
-        reason: `Complaint: ${String(resolution || complaint.resolution || "resolved").trim().slice(0, 200)}`,
-        adminId,
-      });
-      if (recorded.error) {
-        await Complaint.updateOne({ _id: id }, { $set: { refundAmount: 0 } });
-        return res.status(recorded.error.status).json({ success: false, message: recorded.error.message });
-      }
-      complaint.refundAmount = refund;
-    }
-
-    // Update resolution details and mark as RESOLVED
-    if (resolution) complaint.resolution = resolution;
-    if (reServiceScheduled !== undefined) complaint.reServiceScheduled = reServiceScheduled;
-    if (adminNotes) complaint.adminNotes = adminNotes;
-    complaint.status = "RESOLVED";
-
-    await complaint.save();
-
-    // Create timeline entry
-    const timeline = new ComplaintTimeline({
-      complaintId: complaint._id,
-      status: "RESOLVED",
-      previousStatus,
-      updatedBy: adminId,
-      notes: "Resolution added/updated",
+      if (resolution) row.resolution = resolution;
+      if (reServiceScheduled !== undefined) row.reServiceScheduled = reServiceScheduled;
+      if (adminNotes) row.adminNotes = adminNotes;
+      row.status = "RESOLVED";
+      await row.save({ session });
+      await ComplaintTimeline.create([{
+        complaintId: row._id, status: "RESOLVED", previousStatus, updatedBy: adminId, notes: "Resolution added/updated",
+      }], { session });
+      return row;
     });
 
-    await timeline.save();
-
     // Send push notification
-    if (complaint.userId.fcmToken) {
+    if (complaint.userId?.fcmToken) {
       console.log(`Sending resolution notification to user ${complaint.userId._id}`);
       await sendPushNotification(
         complaint.userId.fcmToken,
@@ -306,6 +309,7 @@ const addComplaintResolution = async (req, res) => {
       data: { complaint }
     });
   } catch (error) {
+    if (error.refusalStatus) return res.status(error.refusalStatus).json({ success: false, message: error.message });
     console.error("Add complaint resolution error:", error);
     res.status(500).json({
       success: false,

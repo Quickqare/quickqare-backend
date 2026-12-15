@@ -29,10 +29,7 @@ const BookingTimeline = require("../admin/models/BookingTimeline");
 const { sendPartnerPush } = require("./pushNotification.service");
 const { alertOps } = require("./opsAlert.service");
 const {
-  PARTNER_DAILY_CANCEL_LIMIT,
-  PARTNER_WEEKLY_CANCEL_LIMIT,
-  FREE_RELEASE_MIN_HOURS,
-  FREE_RELEASES_PER_WEEK,
+  DEFAULT_PARTNER_CANCEL_RULES,
   checkStrikeAllowance,
   freeReleasesLeft,
 } = require("./partnerLifecycle.service");
@@ -536,8 +533,9 @@ async function liftExpiredSuspensions(now = new Date()) {
    STANDING (shown in the partner app)
 ===================================================== */
 
-function computePartnerStanding(partner, now = new Date()) {
-  const { effectiveWeekly } = checkStrikeAllowance(partner, now);
+// `rules`: the admin's cancel rules (partnerLifecycle.getPartnerCancelRules).
+function computePartnerStanding(partner, now = new Date(), rules = DEFAULT_PARTNER_CANCEL_RULES) {
+  const { effectiveWeekly } = checkStrikeAllowance(partner, now, rules);
   const cancelledToday =
     partner.lastDailyCancelDate === localDayKey(now) ? Number(partner.dailyCancelCount || 0) : 0;
   const suspendedUntil =
@@ -545,12 +543,16 @@ function computePartnerStanding(partner, now = new Date()) {
 
   return {
     cancellationsThisWeek: effectiveWeekly,
-    weeklyCancelLimit: PARTNER_WEEKLY_CANCEL_LIMIT,
+    weeklyCancelLimit: rules.weeklyLimit,
     cancelledToday,
-    dailyCancelLimit: PARTNER_DAILY_CANCEL_LIMIT,
-    freeReleasesLeft: freeReleasesLeft(partner, now),
-    freeReleasesPerWeek: FREE_RELEASES_PER_WEEK,
-    freeReleaseMinHours: FREE_RELEASE_MIN_HOURS,
+    dailyCancelLimit: rules.dailyLimit,
+    freeReleasesLeft: freeReleasesLeft(partner, now, rules),
+    freeReleasesPerWeek: rules.freeReleasesPerWeek,
+    freeReleaseMinHours: rules.freeReleaseMinHours,
+    // What a cancel costs, so the app can say so before the partner confirms.
+    cancelPenaltyInr: rules.cancelPenaltyInr,
+    lateCancelPenaltyInr: rules.lateCancelPenaltyInr,
+    lateCancelWithinHours: rules.lateCancelWithinHours,
     newJobsPausedUntil: suspendedUntil,
   };
 }

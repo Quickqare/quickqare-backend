@@ -8,16 +8,9 @@ const { success, fail } = require("../../utils/response");
 
 const router = express.Router();
 
-const TIMEZONE = "Asia/Kolkata";
-
+const { TIMEZONE, boundary } = require("../../utils/reportRange");
+const { addRefundFields, addRefundedGst } = require("../../utils/refundNetStages");
 const round2 = (value) => Math.round(Number(value || 0) * 100) / 100;
-
-const parseDateOnly = (value, endOfDay = false) => {
-  if (!value) return null;
-  const suffix = endOfDay ? "T23:59:59.999Z" : "T00:00:00.000Z";
-  const date = new Date(`${value}${suffix}`);
-  return Number.isNaN(date.getTime()) ? null : date;
-};
 
 router.use(authenticateAdmin);
 router.use(authorize(PERMISSIONS.AUDIT_READ));
@@ -27,8 +20,8 @@ router.get("/gst", async (req, res) => {
     const startRaw = asSingleString(req.query.start);
     const endRaw = asSingleString(req.query.end);
 
-    const startDate = parseDateOnly(startRaw);
-    const endDate = parseDateOnly(endRaw, true);
+    const startDate = boundary(startRaw, false, true);
+    const endDate = boundary(endRaw, true, true);
 
     if (!startDate || !endDate) {
       return fail(res, 400, "VALIDATION_ERROR", "start and end (YYYY-MM-DD) are required", null, {
@@ -47,43 +40,6 @@ router.get("/gst", async (req, res) => {
       createdAt: { $gte: startDate, $lte: endDate },
     };
 
-    // A refund on record (owed or already paid back) is money the booking no
-    // longer keeps, so the tax inside it is not collected either. The tax share
-    // of a refund is its share of the total the customer paid, and a refund is
-    // never counted past that total (an on-site estimate paid on top of the
-    // booking is not part of these figures).
-    const addRefundFields = {
-      $addFields: {
-        refundedAmount: {
-          $min: [
-            {
-              $cond: [
-                { $in: [{ $ifNull: ["$refundStatus", "NONE"] }, ["PENDING", "PROCESSED"]] },
-                { $ifNull: ["$refundAmount", 0] },
-                0,
-              ],
-            },
-            { $ifNull: ["$totalAmount", 0] },
-          ],
-        },
-      },
-    };
-    const addRefundedGst = {
-      $addFields: {
-        refundedGstAmount: {
-          $cond: [
-            { $gt: [{ $ifNull: ["$totalAmount", 0] }, 0] },
-            {
-              $multiply: [
-                { $ifNull: ["$gstAmount", 0] },
-                { $divide: ["$refundedAmount", "$totalAmount"] },
-              ],
-            },
-            0,
-          ],
-        },
-      },
-    };
     const sums = {
       bookingCount: { $sum: 1 },
       baseAmount: { $sum: "$baseAmount" },
@@ -93,31 +49,17 @@ router.get("/gst", async (req, res) => {
       refundedGstAmount: { $sum: "$refundedGstAmount" },
     };
 
-    const [summaryRows, dailyRows] = await Promise.all([
-      Booking.aggregate([
-        { $match: match },
-        addRefundFields,
-        addRefundedGst,
-        { $group: { _id: null, ...sums } },
-      ]),
-      Booking.aggregate([
-        { $match: match },
-        addRefundFields,
-        addRefundedGst,
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: "%Y-%m-%d",
-                date: "$createdAt",
-                timezone: TIMEZONE,
-              },
-            },
-            ...sums,
-          },
-        },
-        { $sort: { _id: 1 } },
-      ]),
+    // Derive both displays from the same read. Independent queries could
+    // include a different refund or booking in the summary than in the CSV.
+    const dailyRows = await Booking.aggregate([
+      { $match: match },
+      addRefundFields,
+      addRefundedGst,
+      { $group: {
+        _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: TIMEZONE } },
+        ...sums,
+      } },
+      { $sort: { _id: 1 } },
     ]);
 
     // gstAmount / totalAmount stay as collected; the net figures take refunds off.
@@ -138,14 +80,20 @@ router.get("/gst", async (req, res) => {
       };
     };
 
+    const rows = dailyRows.map((row) => ({ date: row._id, ...shape(row) }));
+    const totals = {};
+    for (const key of Object.keys(sums)) {
+      totals[key] = rows.reduce((sum, row) => sum + Math.round(row[key] * 100), 0) / 100;
+    }
+
     return success(
       res,
       {
         startDate: startRaw,
         endDate: endRaw,
         timezone: TIMEZONE,
-        summary: shape(summaryRows[0] || {}),
-        rows: dailyRows.map((row) => ({ date: row._id, ...shape(row) })),
+        summary: shape(totals),
+        rows,
       },
       { requestId: req.requestId }
     );

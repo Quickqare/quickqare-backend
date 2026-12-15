@@ -21,6 +21,7 @@ const {
 } = require("../utils/authCookie");
 const { revokeIfValid, disconnectSocketsUsingToken } = require("../utils/tokenRevocation");
 const { toNationalPhone, INVALID_PHONE_MESSAGE } = require("../utils/phone");
+const { grantSignupBonus } = require("../services/userWallet.service");
 
 const USER_TOKEN_TTL = String(process.env.USER_JWT_TTL || "90d");
 const IS_PRODUCTION = String(process.env.NODE_ENV || "").toLowerCase() === "production";
@@ -125,6 +126,7 @@ exports.verifyOtp = async (req, res) => {
       // Generate referral code for new user
       user.referralCode = await getUniqueReferralCode();
       await user.save();
+      await grantSignupBonus(user._id);
     } else {
       const update = {};
       const cleanName = String(name || "").trim();
@@ -277,6 +279,7 @@ exports.exchangeMsg91AccessToken = async (req, res) => {
       // Generate referral code for new user
       user.referralCode = await getUniqueReferralCode();
       await user.save();
+      await grantSignupBonus(user._id);
     } else {
       const update = {};
       const cleanName = String(name || "").trim();
@@ -359,6 +362,15 @@ exports.logout = async (req, res) => {
     const tokens = [...new Set([bearer, cookieToken].filter(Boolean))];
     await Promise.all(tokens.map(revokeIfValid));
     tokens.forEach(disconnectSocketsUsingToken);
+    // Removal is conditional on both the authenticated account and this device.
+    const device = req.body?.fcmToken;
+    if (bearer && typeof device === "string" && device.trim()) {
+      let payload;
+      try { payload = jwt.verify(bearer, process.env.JWT_SECRET); } catch { /* expired */ }
+      if (payload?.role === "user" && payload.id) {
+        await User.updateOne({ _id: payload.id, fcmToken: device.trim() }, { $set: { fcmToken: "" } });
+      }
+    }
   } catch (error) {
     // Still clear the cookie; report the failure so the client can retry.
     console.error("Logout revoke error:", error.message);

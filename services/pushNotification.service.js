@@ -5,6 +5,10 @@ const { isQuietHours } = require("../utils/partnerHours");
    (high importance, ringtone sound). A device whose app build doesn't have it
    yet falls back to FCM's default channel, so old builds still get the push. */
 const JOB_ALERTS_CHANNEL = "job_alerts";
+// Customer app channels (created natively in its MainApplication.kt). An older
+// app build without them falls back to Android's default channel, harmlessly.
+const BOOKING_UPDATES_CHANNEL = "booking_updates";
+const PROMOTIONS_CHANNEL = "promotions";
 
 /* FCM error codes that mean the token is permanently invalid (app uninstalled,
    token rotated/expired). When we see one, the stored token is dead — clear it
@@ -214,6 +218,7 @@ async function sendBookingStatusPush(token, status, bookingId, details = {}) {
       // A guest add-on is its own booking; this points at the visit it rides on.
       ...(details.parentBookingId ? { parentBookingId: String(details.parentBookingId) } : {}),
     },
+    channelId: BOOKING_UPDATES_CHANNEL,
   });
 }
 
@@ -245,6 +250,13 @@ async function notifyCustomerOfBookingStatus(userId, status, bookingId, details 
 async function notifyPartner(partnerId, { type, title, body, data = {} }) {
   try {
     if (!partnerId) return;
+    if (/^(PAYOUT_ACCOUNT_|WITHDRAWAL_)/.test(type)) {
+      await require("../models/PartnerSecurityAlert").create({ partnerId, title, body })
+        .catch(() => console.warn("Could not store partner alert"));
+      title = "QuickQare Partner";
+      body = "Open the app to review an account update.";
+      data = {};
+    }
     const Partner = require("../models/Partner");
     const partner = await Partner.findById(partnerId).select("fcmToken").lean();
     if (partner?.fcmToken) {
@@ -252,6 +264,52 @@ async function notifyPartner(partnerId, { type, title, body, data = {} }) {
     }
   } catch (err) {
     console.error("[push] notifyPartner error:", err.message);
+  }
+}
+
+/* ── "A coupon for you" — told to the customers an admin chose ──
+   Sent on the low-importance promotions channel, so it never rings. Returns how
+   many customers have a device to tell; the sending itself carries on in the
+   background and never throws. */
+async function notifyCustomersOfCoupon(userIds, coupon) {
+  try {
+    if (!Array.isArray(userIds) || !userIds.length) return 0;
+    const User = require("../models/User");
+    const users = await User.find({
+      _id: { $in: userIds },
+      fcmToken: { $nin: ["", null] },
+      status: { $ne: "BLOCKED" },
+      isDeleted: { $ne: true },
+    })
+      .select("fcmToken")
+      .lean();
+
+    const value = Number(coupon.discountValue) || 0;
+    const what = coupon.discountType === "flat"
+      ? `₹${value} off`
+      : `${value}% off${coupon.maxDiscount ? ` up to ₹${coupon.maxDiscount}` : ""}`;
+    const until = coupon.expiresAt
+      ? ` Valid till ${new Date(coupon.expiresAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" })}.`
+      : "";
+    const message = {
+      type: "COUPON",
+      title: "A coupon just for you",
+      body: `Use ${coupon.code} for ${what} on your next booking.${until}`,
+      data: { code: coupon.code },
+      channelId: PROMOTIONS_CHANNEL,
+    };
+
+    // In the background, a few at a time, so a long list never holds up the admin.
+    (async () => {
+      for (let i = 0; i < users.length; i += 25) {
+        await Promise.all(users.slice(i, i + 25).map((u) => sendPush({ token: u.fcmToken, ...message })));
+      }
+    })().catch((err) => console.error("[push] coupon notify error:", err.message));
+
+    return users.length;
+  } catch (err) {
+    console.error("[push] notifyCustomersOfCoupon error:", err.message);
+    return 0;
   }
 }
 
@@ -274,7 +332,7 @@ async function sendPromoBroadcast({ title, body, imageUrl }) {
     // apps that abuse high priority for non-time-sensitive messages.
     android: {
       priority: "normal",
-      ...(imageUrl ? { notification: { imageUrl } } : {}),
+      notification: { channelId: PROMOTIONS_CHANNEL, ...(imageUrl ? { imageUrl } : {}) },
     },
   });
 }
@@ -290,4 +348,5 @@ module.exports = {
   notifyCustomerOfBookingStatus,
   notifyPartner,
   sendPromoBroadcast,
+  notifyCustomersOfCoupon,
 };

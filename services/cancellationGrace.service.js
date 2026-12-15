@@ -20,6 +20,13 @@
 const Booking = require("../models/Booking");
 const AdminSetting = require("../admin/models/AdminSetting");
 
+// The grace window is never more than this share of the notice given
+// (mirrored in the apps' getRefundSchedule so checkout shows the same deadline).
+const GRACE_MAX_SHARE_OF_LEAD = 0.25;
+
+// A professional has been attached to the booking (or is further along).
+const PARTNER_ASSIGNED_STATUSES = ["ASSIGNED", "CONFIRMED", "PARTNER_ACCEPTED"];
+
 const DEFAULT_FREE_CANCEL_LIMIT = 3;
 const DEFAULT_FREE_CANCEL_LIMIT_DAYS = 30;
 
@@ -82,6 +89,7 @@ async function computeFreeCancelFields({ merged, scheduledStartAt, userId, setti
   const none = {
     freeCancelUntil: null,
     freeCancelEndsOnPartnerDeparture: false,
+    freeCancelEndsOnPartnerAssigned: false,
     freeCancelBlockedByLimit: false,
   };
   if (!merged?.anyWindow) return none;
@@ -101,21 +109,46 @@ async function computeFreeCancelFields({ merged, scheduledStartAt, userId, setti
     return { ...none, freeCancelBlockedByLimit: true };
   }
 
+  // The window shrinks with the notice: at most GRACE_MAX_SHARE_OF_LEAD of the
+  // time left before the slot, so a booking made 40 minutes ahead is not free
+  // to cancel almost until the professional is at the door. A slot that is
+  // already due leaves no window to promise.
+  let until = now + minutes * 60 * 1000;
+  const startMs = scheduledStartAt ? new Date(scheduledStartAt).getTime() : NaN;
+  if (Number.isFinite(startMs)) {
+    until = Math.min(until, now + (startMs - now) * GRACE_MAX_SHARE_OF_LEAD);
+  }
+  if (!(until > now)) return none;
+
   return {
-    freeCancelUntil: new Date(now + minutes * 60 * 1000),
+    freeCancelUntil: new Date(until),
     freeCancelEndsOnPartnerDeparture: Boolean(merged.endsOnPartnerDeparture),
+    freeCancelEndsOnPartnerAssigned: effectiveSettings?.cancellation?.freeCancelEndsOnAssign === true,
     freeCancelBlockedByLimit: false,
   };
 }
 
 // Whether a cancel right now falls inside the booking's free-cancel window.
 // (ARRIVED is handled separately by the cancel flow — always 0%.)
-function isFreeCancelActive(booking, now = Date.now()) {
+// Never free once the slot start has passed (also protects bookings stored
+// before the window was capped at the slot start). startAt falls back to
+// booking.scheduledStartAt.
+function isFreeCancelActive(booking, now = Date.now(), startAt) {
   if (!booking?.freeCancelUntil) return false;
   if (now > new Date(booking.freeCancelUntil).getTime()) return false;
+  const startMs = new Date(startAt || booking.scheduledStartAt || NaN).getTime();
+  if (Number.isFinite(startMs) && now >= startMs) return false;
   if (
     booking.freeCancelEndsOnPartnerDeparture &&
     PARTNER_DEPARTED_STATUSES.includes(booking.status)
+  ) {
+    return false;
+  }
+  // Optional admin rule (fixed on the booking): the window also closes as soon
+  // as a professional is assigned, since that is when their time is committed.
+  if (
+    booking.freeCancelEndsOnPartnerAssigned &&
+    (PARTNER_ASSIGNED_STATUSES.includes(booking.status) || PARTNER_DEPARTED_STATUSES.includes(booking.status))
   ) {
     return false;
   }
@@ -123,6 +156,7 @@ function isFreeCancelActive(booking, now = Date.now()) {
 }
 
 module.exports = {
+  GRACE_MAX_SHARE_OF_LEAD,
   DEFAULT_FREE_CANCEL_LIMIT,
   DEFAULT_FREE_CANCEL_LIMIT_DAYS,
   PARTNER_DEPARTED_STATUSES,

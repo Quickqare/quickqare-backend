@@ -5,26 +5,18 @@ const User = require("../../../models/User");
 const authenticateAdmin = require("../../middleware/authenticateAdmin");
 const authorize = require("../../middleware/authorize");
 const { PERMISSIONS } = require("../../constants/permissions");
-const { asSingleString } = require("../../utils/common");
+const { requireRange, dailyId } = require("../../utils/reportRange");
 const { success, fail } = require("../../utils/response");
 
 const router = express.Router();
 
 router.use(authenticateAdmin, authorize(PERMISSIONS.DASHBOARD_READ));
 
-router.get("/kpis", async (req, res) => {
+const trendRange = requireRange((req) => Math.max(1, Math.min(Number(req.query.days || 14), 90)));
+
+router.get("/kpis", requireRange("today"), async (req, res) => {
   try {
-    const now = new Date();
-    let start, end;
-
-    if (req.query.start && req.query.end) {
-      start = new Date(req.query.start);
-      end   = new Date(req.query.end);
-    } else {
-      start = new Date(now); start.setHours(0, 0, 0, 0);
-      end   = new Date(now); end.setHours(23, 59, 59, 999);
-    }
-
+    const { startDate: start, endDate: end } = req.reportRange;
     const dateFilter = { createdAt: { $gte: start, $lte: end } };
 
     const [
@@ -68,27 +60,14 @@ router.get("/kpis", async (req, res) => {
   }
 });
 
-router.get("/revenue-trend", async (req, res) => {
+router.get("/revenue-trend", trendRange, async (req, res) => {
   try {
-    let start, end;
-    if (req.query.start && req.query.end) {
-      start = new Date(req.query.start);
-      end   = new Date(req.query.end);
-    } else {
-      const days = Math.max(1, Math.min(Number(asSingleString(req.query.days) || 14), 90));
-      start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - (days - 1));
-      end   = new Date(); end.setHours(23, 59, 59, 999);
-    }
-
+    const { startDate: start, endDate: end } = req.reportRange;
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: start, $lte: end }, "payment.status": "PAID" } },
       {
         $group: {
-          _id: {
-            y: { $year: "$createdAt" },
-            m: { $month: "$createdAt" },
-            d: { $dayOfMonth: "$createdAt" },
-          },
+          _id: dailyId,
           totalRevenue: { $sum: "$totalAmount" },
         },
       },
@@ -103,27 +82,14 @@ router.get("/revenue-trend", async (req, res) => {
   }
 });
 
-router.get("/bookings-trend", async (req, res) => {
+router.get("/bookings-trend", trendRange, async (req, res) => {
   try {
-    let start, end;
-    if (req.query.start && req.query.end) {
-      start = new Date(req.query.start);
-      end   = new Date(req.query.end);
-    } else {
-      const days = Math.max(1, Math.min(Number(asSingleString(req.query.days) || 14), 90));
-      start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - (days - 1));
-      end   = new Date(); end.setHours(23, 59, 59, 999);
-    }
-
+    const { startDate: start, endDate: end } = req.reportRange;
     const rows = await Booking.aggregate([
       { $match: { createdAt: { $gte: start, $lte: end } } },
       {
         $group: {
-          _id: {
-            y: { $year: "$createdAt" },
-            m: { $month: "$createdAt" },
-            d: { $dayOfMonth: "$createdAt" },
-          },
+          _id: dailyId,
           totalBookings: { $sum: 1 },
         },
       },

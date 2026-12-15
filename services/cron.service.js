@@ -795,6 +795,7 @@ Runs once daily.
 const PARTNER_HISTORY_PURGEABLE_STATUSES = ["COMPLETED", "CANCELLED"];
 
 async function purgeOldPartnerJobHistory() {
+  await require("./partnerClosure").retryClosedAccounts().catch(() => console.warn("Closure cleanup unavailable"));
   try {
     const Booking = require("../models/Booking");
     const Dispute = require("../admin/models/Dispute");
@@ -1183,6 +1184,7 @@ function withOverlapGuard(name, fn) {
 }
 
 function initCronJobs() {
+  const monitor = require("../admin/services/operationsMonitor");
   const jobs = [
     { name: "cancelStaleBookings", fn: cancelStaleBookings, interval: CHECK_INTERVAL_MS },
     { name: "dispatchQueuedBookings", fn: dispatchQueuedBookings, interval: CHECK_INTERVAL_MS },
@@ -1214,6 +1216,7 @@ function initCronJobs() {
     { name: "learnServiceDurations", fn: learnServiceDurations, interval: LEARNING_INTERVAL_MS },
     { name: "learnTravelTimes", fn: learnTravelTimes, interval: LEARNING_INTERVAL_MS },
     { name: "runScoreWeightShadow", fn: runScoreWeightShadow, interval: SHADOW_INTERVAL_MS },
+    { name: "scanOperations", fn: monitor.scanOperations, interval: monitor.INTERVAL },
   ];
 
   jobs.forEach((job, i) => {

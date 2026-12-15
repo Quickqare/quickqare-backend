@@ -1,3 +1,4 @@
+const { decimalInput } = require("../../utils/decimalInput");
 const express = require("express");
 const mongoose = require("mongoose");
 const Booking = require("../../../models/Booking");
@@ -96,6 +97,13 @@ router.get("/refunds", authorize(PERMISSIONS.PAYMENTS_REFUND), async (req, res) 
     const status = String(asSingleString(req.query.status) || "").toUpperCase();
     const refundStatus = ["PENDING", "PROCESSED", "FAILED"].includes(status) ? status : "PENDING";
     const filter = { refundStatus };
+    if (req.query.bookingId !== undefined) {
+      const id = asSingleString(req.query.bookingId);
+      if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+        return fail(res, 400, "VALIDATION_ERROR", "Select a valid booking");
+      }
+      filter._id = id;
+    }
 
     const [rows, total] = await Promise.all([
       Booking.find(filter)
@@ -182,10 +190,25 @@ router.post(
       }
 
       const referenceId = String(req.body.referenceId || "").trim().slice(0, 100);
+      // Match the complete split the operator reviewed, including any earlier
+      // refund. A concurrent partial payout or new obligation must force review.
+      const hasReview = req.body.expectedAmountInr !== undefined || req.body.expectedPaidBackInr !== undefined;
+      let reviewed;
+      if (hasReview) {
+        const amount = decimalInput(req.body.expectedAmountInr);
+        const paidBack = decimalInput(req.body.expectedPaidBackInr);
+        if (!(amount > 0) || !Number.isFinite(paidBack)) {
+          return fail(res, 400, "VALIDATION_ERROR", "Invalid reviewed refund amounts", null, { requestId: req.requestId });
+        }
+        reviewed = { amount, paidBack };
+      }
+      const conflict = () => fail(res, 409, "REFUND_CONFLICT",
+        "The refund changed or is being processed. Refresh and verify the balance before retrying.", null, { requestId: req.requestId });
       if (!referenceId) {
         // No refund ID typed = "send it for me": pay it through Razorpay now.
         const { issueAutoRefund } = require("../../../services/autoRefund.service");
-        const auto = await issueAutoRefund(bookingId, { adminId: req.adminUser.id });
+        const auto = await issueAutoRefund(bookingId, { adminId: req.adminUser.id, reviewed });
+        if (reviewed && auto.status === "skipped" && auto.reason === "not_eligible") return conflict();
         if (auto.status === "processed") {
           // partial: more was added to this refund while it was being sent —
           // the sent part is recorded, the rest is still owed (PENDING).
@@ -213,7 +236,8 @@ router.post(
         );
       }
 
-      const settled = await settleRefund({ bookingId, referenceId, adminId: req.adminUser.id });
+      const settled = await settleRefund({ bookingId, referenceId, adminId: req.adminUser.id, reviewed });
+      if (!settled && reviewed) return conflict();
       if (!settled) {
         const exists = await Booking.exists({ _id: bookingId });
         return exists

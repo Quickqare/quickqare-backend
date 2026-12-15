@@ -204,16 +204,35 @@ router.post(
 ===================================================== */
 router.get("/wallet", partnerAuth, walletController.getWallet);
 router.get("/wallet/history", partnerAuth, walletController.getWalletHistory);
-router.post("/wallet/withdraw", partnerAuth, walletController.requestWithdrawal);
+const confirmation = require("../middlewares/payoutConfirmation");
+const payoutSendLimit = require("express-rate-limit")({
+  windowMs: 3600000, max: 5, keyGenerator: req => "payout:" + req.partner._id,
+  message: { message: "Too many confirmation requests. Try again later." },
+});
+router.post("/payout-confirmation", partnerAuth, payoutSendLimit, confirmation.start);
+router.post("/wallet/withdraw", partnerAuth, confirmation.confirm("withdraw"), walletController.requestWithdrawal);
+router.get("/security-alerts", partnerAuth, async (req, res, next) => {
+  try {
+    const alerts = await require("../models/PartnerSecurityAlert").find({ partnerId: req.partner._id })
+      .sort({ createdAt: -1 }).limit(30).select("title body createdAt").lean();
+    res.json({ alerts });
+  } catch (err) { next(err); }
+});
 
 // Where withdrawals are paid: one bank account or UPI ID, admin-verified.
 router.get("/payout-account", partnerAuth, payoutAccountController.getPayoutAccount);
-router.put("/payout-account", partnerAuth, payoutAccountController.savePayoutAccount);
+router.put("/payout-account", partnerAuth, confirmation.confirm("account"), payoutAccountController.savePayoutAccount);
 
 /**
  * Delete partner account (soft delete)
  * DELETE /api/partner/me
  */
-router.delete("/me", partnerAuth, partnerController.deletePartnerAccount);
+router.post("/estimate/withdraw", partnerAuth, partnerController.withdrawEstimate);
+router.get("/me/closure", partnerAuth, partnerController.getClosureSummary);
+const closureLimiter = require("express-rate-limit")({
+  windowMs: 15 * 60 * 1000, max: 5, keyGenerator: req => "close:" + req.partner._id,
+  message: { message: "Too many confirmation attempts. Try again in 15 minutes." },
+});
+router.delete("/me", partnerAuth, closureLimiter, partnerController.deletePartnerAccount);
 
 module.exports = router;

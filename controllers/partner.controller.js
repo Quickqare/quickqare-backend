@@ -1,8 +1,10 @@
+require("../models/User"); // Register the model used by booking.user population.
+const { visitDetailsAllowed } = require("../utils/visitPrivacy");
 const mongoose = require("mongoose");
 const Booking = require("../models/Booking");
 const Partner = require("../models/Partner");
 const { markJobsSeen } = require("../services/partnerDuty.service");
-const PartnerPayoutAccount = require("../models/PartnerPayoutAccount");
+const { closureSummary, cleanClosedAccount } = require("../services/partnerClosure");
 const Dispute = require("../admin/models/Dispute");
 const Service = require("../models/service.model");
 const CatalogItem = require("../models/CatalogItem");
@@ -75,10 +77,7 @@ function toPartnerJobPayload(booking, partnerId, { isPartnerCancelled = false, e
     ? "COMPLETED"
     : booking?.status === "CONFIRMED" ? "PARTNER_ACCEPTED" : (booking?.status || "ASSIGNED");
 
-  // The customer's number is only for reaching them during the job. Once it's
-  // finished for this partner (completed or cancelled) it's withheld, so job
-  // history can't be used to contact customers outside the platform.
-  const jobFinished = partnerStatus === "COMPLETED" || partnerStatus === "CANCELLED";
+  const visible = visitDetailsAllowed(booking, partnerStatus);
 
   // "The customer" the partner sees and calls: whoever is at the address — the
   // account holder, or the person they booked for.
@@ -102,22 +101,27 @@ function toPartnerJobPayload(booking, partnerId, { isPartnerCancelled = false, e
   return {
     id: String(booking?._id || ""),
     bookingId: String(booking?._id || ""),
+    estimate: !isPartnerCancelled && booking.estimateStatus && booking.estimateStatus !== "none" ? {
+      version: booking.estimateVersion || 1, amount: booking.estimateTotal,
+      status: booking.estimateStatus, paymentStatus: booking.estimatePayment?.status || "NONE",
+      canWithdraw: String(booking.partner) === String(partnerId),
+    } : null,
     serviceName: String(firstServiceName),
     serviceCategory: booking?.serviceCategory || firstService?.category || "general",
     services,
-    customerName: contact.name,
-    customerPhone: jobFinished ? "" : contact.phone,
-    address: String(booking?.address || "").trim(),
-    houseDetails: booking?.houseDetails ? String(booking.houseDetails).trim() : null,
-    landmark: booking?.landmark ? String(booking.landmark).trim() : null,
+    customerName: visible ? contact.name : "Customer",
+    customerPhone: visible ? contact.phone : "",
+    address: visible ? String(booking?.address || "").trim() : "",
+    houseDetails: visible && booking?.houseDetails ? String(booking.houseDetails).trim() : null,
+    landmark: visible && booking?.landmark ? String(booking.landmark).trim() : null,
     pincode: booking?.pincode ? String(booking.pincode) : "",
-    customerLatitude: Number.isFinite(customerLatitude) ? customerLatitude : null,
-    customerLongitude: Number.isFinite(customerLongitude) ? customerLongitude : null,
+    customerLatitude: visible && Number.isFinite(customerLatitude) ? customerLatitude : null,
+    customerLongitude: visible && Number.isFinite(customerLongitude) ? customerLongitude : null,
     amount,
     price: amount,
     isTeamJob,
     isPrimary,
-    helpers,
+    helpers: visible ? helpers : [],
     scheduledDate: booking?.scheduledDate || null,
     scheduledTime: booking?.scheduledTime || "",
     // Exact start instant — the app orders jobs and picks the current one by it
@@ -173,7 +177,8 @@ exports.acceptBooking = async (req, res) => {
     // raw document: the raw booking carries serviceStartCode (the customer's
     // in-app start code) and payment internals, which must never reach a
     // partner-facing response.
-    const booking = await Booking.findById(bookingId)
+    const booking = await Booking.findOne({ _id: bookingId, $or: [{ partner: partnerId }, { additionalPartners: partnerId }] })
+      .populate("user", "name phone")
       .populate("services.serviceId")
       .populate("primaryService");
     if (!booking) {
@@ -288,6 +293,7 @@ exports.updateFcmToken = async (req, res) => {
       { $set: { fcmToken: "" } }
     );
 
+    req.partner.fcmSessionHash = req.partnerSessionHash;
     req.partner.fcmToken = trimmedToken;
     req.partner.lastOnlineAt = new Date();
     await req.partner.save();
@@ -380,26 +386,11 @@ exports.updateLocation = async (req, res) => {
     req.partner.lastOnlineAt = new Date();
     await req.partner.save();
 
-    // Emit partner live location for currently active user bookings.
-    const activeBookings = await Booking.find({
-      $or: [{ partner: req.partner._id }, { additionalPartners: req.partner._id }],
-      status: {
-        $in: ["CONFIRMED", "PARTNER_ACCEPTED", "ON_THE_WAY", "ARRIVED", "IN_PROGRESS"],
-      },
-    }).select("_id user");
-
-    if (global.io && activeBookings.length) {
-      activeBookings.forEach((booking) => {
-        global.io.to(`user_${booking.user}`).emit("partner_location_update", {
-          bookingId: booking._id.toString(),
-          partnerId: req.partner._id.toString(),
-          latitude,
-          longitude,
-          pincode: req.partner.currentPincode || "",
-          address: req.partner.currentAddress || "",
-          updatedAt: req.partner.lastLocationAt,
-        });
-      });
+    // Matching pings are private. Only explicit trip updates reach a customer.
+    if (typeof req.body.bookingId === "string" && mongoose.isObjectIdOrHexString(req.body.bookingId)) {
+      await require("../services/tripLocation").publishTripPoint(
+        req.body.bookingId, req.partner._id, latitude, longitude, req.body.capturedAt
+      );
     }
 
     return res.json({
@@ -548,7 +539,7 @@ exports.uploadMySelfie = async (req, res) => {
 
     // Targeted write; the pre-image is the selfie this one replaces.
     const before = await Partner.findOneAndUpdate(
-      { _id: req.partner._id },
+      { _id: req.partner._id, isDeleted: { $ne: true } },
       { $set: { selfieUrl, selfieVerificationStatus: "PENDING", selfieRejectionReason: "" } },
       { new: false }
     )
@@ -731,23 +722,9 @@ exports.submitEstimate = async (req, res) => {
       });
     }
 
-    // Block re-submission after the customer has already responded. Allowed
-    // states are "none" (first estimate) and "pending" (correcting an estimate
-    // the customer hasn't acted on yet). Without this guard, a partner could
-    // spam new estimates after a rejection.
-    const currentEstimateStatus = String(booking.estimateStatus || "none");
-    if (currentEstimateStatus === "approved") {
-      return res.status(409).json({
-        success: false,
-        message: "An estimate has already been approved for this booking",
-      });
-    }
-    if (currentEstimateStatus === "rejected") {
-      return res.status(409).json({
-        success: false,
-        message:
-          "The previous estimate was rejected by the customer. Contact support if you need to revise the scope.",
-      });
+    // One immutable quote per visit while older clients cannot echo a version.
+    if (booking.estimateStatus && booking.estimateStatus !== "none") {
+      return res.status(409).json({ success: false, message: "An estimate already exists. Refresh this job." });
     }
 
     // Fetch live prices from CatalogItem (admin-set) so price changes are always respected
@@ -811,13 +788,15 @@ exports.submitEstimate = async (req, res) => {
     // from summing them.
     estimateTotal = Math.round(estimateTotal);
 
-    booking.estimateItems = estimateItems;
-    booking.estimateTotal = estimateTotal;
-    booking.estimateStatus = "pending";
-    booking.estimateSubmittedAt = new Date();
-    booking.estimateApprovedAt = null;
-    booking.estimateRejectedAt = null;
-    await booking.save();
+    const submitted = await Booking.findOneAndUpdate({
+      _id: booking._id, status: booking.status, estimateStatus: { $in: [null, "none"] },
+      estimateClosed: { $ne: true }, "teamAllocations.status": { $ne: "COMPLETED" },
+      $or: [{ partner: partnerId }, { additionalPartners: partnerId }],
+    }, { $set: {
+      estimateItems, estimateTotal, estimateStatus: "pending", estimateSubmittedAt: new Date(),
+      estimateApprovedAt: null, estimateRejectedAt: null, estimateVersion: 1,
+    } }, { new: true });
+    if (!submitted) return res.status(409).json({ success: false, message: "Job changed. Refresh before submitting." });
 
     // Notify customer in real time so they can approve/reject
     if (global.io) {
@@ -825,7 +804,8 @@ exports.submitEstimate = async (req, res) => {
         bookingId: booking._id.toString(),
         estimateItems,
         estimateTotal,
-        submittedAt: booking.estimateSubmittedAt,
+        submittedAt: submitted.estimateSubmittedAt,
+        version: submitted.estimateVersion,
       });
     }
     // …and by push: the socket only reaches a customer with the app open, and
@@ -842,6 +822,25 @@ exports.submitEstimate = async (req, res) => {
     console.error("submitEstimate error:", err);
     return res.status(500).json({ success: false, message: "Server error" });
   }
+};
+
+// A racing capture either wins here or goes to refund reconciliation.
+exports.withdrawEstimate = async (req, res, next) => {
+  try {
+    const partner = req.partner._id;
+    const { bookingId, version } = req.body;
+    if (!mongoose.isObjectIdOrHexString(bookingId) || !Number.isSafeInteger(version) || version < 1) {
+      return res.status(400).json({ message: "Refresh the job before removing extras." });
+    }
+    const job = await Booking.findOneAndUpdate({
+      _id: bookingId, status: "IN_PROGRESS", partner,
+      estimateStatus: { $in: ["pending", "approved"] }, "estimatePayment.status": { $ne: "PAID" },
+      estimateVersion: version === 1 ? { $in: [null, 0, 1] } : version,
+    }, { $set: { estimateStatus: "withdrawn" } }, { new: true });
+    if (!job) return res.status(409).json({ message: "Only the lead partner can remove unpaid extras. Refresh the job." });
+    global.io?.to("user_" + job.user).emit("estimate_withdrawn", { bookingId, version });
+    return res.json({ success: true });
+  } catch (err) { return next(err); }
 };
 
 exports.getPartnerBookings = async (req, res) => {
@@ -977,66 +976,51 @@ exports.markBookingsSeen = async (req, res) => {
  * Blocked if partner has an active job in progress.
  * DELETE /api/partner/me
  */
-exports.deletePartnerAccount = async (req, res) => {
+exports.getClosureSummary = async (req, res, next) => {
+  try {
+    return res.json(await closureSummary(req.partner._id));
+  } catch (err) { return next(err); }
+};
+
+exports.deletePartnerAccount = async (req, res, next) => {
   try {
     const partnerId = req.partner?._id;
-    if (!partnerId) {
-      return res.status(401).json({ success: false, message: "Partner auth required" });
+    if (!partnerId) return res.status(401).json({ message: "Partner auth required" });
+    const { currentPassword, reason } = req.body || {};
+    const partner = await Partner.findById(partnerId).select("+password");
+    if (!partner || partner.isDeleted || typeof currentPassword !== "string" ||
+        !currentPassword || currentPassword.length > 256 ||
+        !(await require("bcrypt").compare(currentPassword, partner.password))) {
+      return res.status(403).json({ code: "CONFIRM_PASSWORD", message: "Confirm your current password to close this account." });
     }
-
-    const partner = await Partner.findById(partnerId);
-    if (!partner) {
-      return res.status(404).json({ success: false, message: "Partner not found" });
-    }
-    if (partner.isDeleted) {
-      return res.status(400).json({ success: false, message: "Account already deleted" });
-    }
-
-    // Block if an active job exists
-    const activeJobStatuses = [
-      "ASSIGNED",
-      "CONFIRMED",
-      "PARTNER_ACCEPTED",
-      "ON_THE_WAY",
-      "ARRIVED",
-      "IN_PROGRESS",
-    ];
-    const activeJob = await Booking.findOne({
-      $or: [{ partner: partnerId }, { additionalPartners: partnerId }],
-      status: { $in: activeJobStatuses },
-    }).lean();
-
-    if (activeJob) {
-      return res.status(400).json({
-        success: false,
-        code: "ACTIVE_JOB",
-        message: "You have an active job in progress. Please complete it before deleting your account.",
+    const summary = await closureSummary(partnerId);
+    if (summary.activeJob || summary.unsettled) {
+      return res.status(409).json({
+        code: summary.activeJob ? "ACTIVE_JOB" : "UNSETTLED_FUNDS", summary,
+        message: summary.activeJob ? "Finish your active jobs first." :
+          "Withdraw available funds and wait for settlement. Contact support if a balance cannot be withdrawn.",
       });
     }
-
-    const { reason = "" } = req.body;
-
-    // Payout details go with the account. Any open withdrawal keeps its own
-    // snapshot of the destination, so money already owed can still be paid.
-    await PartnerPayoutAccount.deleteOne({ partnerId });
-
-    partner.name = "Deleted Partner";
-    partner.phone = `deleted_${partnerId}`;
-    partner.email = "";
-    partner.fcmToken = "";
-    partner.isBlocked = true;
-    partner.isDeleted = true;
-    partner.deletedAt = new Date();
-    partner.deleteReason = reason;
-    await partner.save();
-
-    // Close any open app connections for the deleted account.
-    const { disconnectPartnerSockets } = require("../utils/tokenRevocation");
-    disconnectPartnerSockets(partnerId);
-
-    res.json({ success: true, message: "Account deleted successfully" });
-  } catch (err) {
-    console.error("deletePartnerAccount error:", err);
-    res.status(500).json({ success: false, message: "Failed to delete account" });
-  }
+    const deletedAt = new Date();
+    const result = await Partner.updateOne({
+      _id: partnerId, isDeleted: { $ne: true }, password: partner.password, selfieUrl: partner.selfieUrl || { $in: ["", null] },
+    }, {
+      $set: {
+        name: "Deleted Partner", phone: "deleted_" + partnerId, email: "", gender: "",
+        isBlocked: true, isDeleted: true, deletedAt, isOnline: false, isAvailable: false,
+        deleteReason: typeof reason === "string" ? reason.slice(0, 120) : "",
+        closureCleanupPending: true, closureSelfieRef: partner.selfieUrl, selfieUrl: "",
+        selfieVerificationStatus: "PENDING", selfieRejectionReason: "", fcmToken: "",
+      },
+      $unset: {
+        password: 1, dateOfBirth: 1, bankDetails: 1, fcmSessionHash: 1, location: 1,
+        currentAddress: 1, currentPincode: 1, lastLocationAt: 1, lastGeocodedAt: 1,
+        h3Cell: 1, h3ServiceCells: 1, serviceAreas: 1, assignedHubId: 1,
+      },
+    });
+    if (!result.modifiedCount) return res.status(409).json({ message: "Account changed. Refresh and try again." });
+    require("../utils/tokenRevocation").disconnectPartnerSockets(partnerId);
+    await cleanClosedAccount(partnerId).catch(() => console.warn("Partner cleanup pending", partnerId));
+    return res.json({ success: true, receipt: String(partnerId), deletedAt });
+  } catch (err) { return next(err); }
 };

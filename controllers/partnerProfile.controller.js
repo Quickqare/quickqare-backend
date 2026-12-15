@@ -4,6 +4,7 @@ const Category = require("../models/Category");
 const { deriveH3Cell } = require("../utils/h3");
 const { reverseGeocode } = require("../services/geocode.service");
 const { computePartnerStanding } = require("../services/partnerDuty.service");
+const { getPartnerCancelRules } = require("../services/partnerLifecycle.service");
 const { partnerWithSignedSelfie } = require("../utils/sensitiveFileUrl");
 
 /* =============================
@@ -281,7 +282,7 @@ exports.getPartnerProfile = async (req, res) => {
       partner: await partnerWithSignedSelfie(partner),
       // Cancellations this week / free early releases left / pause — shown on
       // the app dashboard so partners know where they stand.
-      standing: computePartnerStanding(partner),
+      standing: computePartnerStanding(partner, new Date(), await getPartnerCancelRules()),
     });
   } catch (error) {
     console.error("getPartnerProfile error:", error);

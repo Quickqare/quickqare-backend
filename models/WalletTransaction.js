@@ -43,6 +43,7 @@ const walletTransactionSchema = new mongoose.Schema(
         "job_payment",
         "penalty",
         "cancellation",
+        "cancellation_compensation",
         "bonus",
         "withdrawal",
         "adjustment",
@@ -128,6 +129,19 @@ walletTransactionSchema.index(
     name: "uniq_job_payment_per_booking",
     partialFilterExpression: {
       reason: "job_payment",
+      bookingId: { $type: "objectId" },
+    },
+  }
+);
+
+// One cancellation share per { partner, booking }: a retried cancel can't pay twice.
+walletTransactionSchema.index(
+  { partnerId: 1, bookingId: 1, reason: 1 },
+  {
+    unique: true,
+    name: "uniq_cancellation_compensation_per_booking",
+    partialFilterExpression: {
+      reason: "cancellation_compensation",
       bookingId: { $type: "objectId" },
     },
   }

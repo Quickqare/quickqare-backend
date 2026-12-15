@@ -29,6 +29,9 @@ const partnerLeadsRoutes = require("./partnerLeads.routes");
 const learningRoutes = require("./learning.routes");
 const adminsRoutes = require("./admins.routes");
 const activityRoutes = require("./activity.routes");
+const creditsRoutes = require("./credits.routes");
+const feesRoutes = require("./fees.routes");
+const cancellationsRoutes = require("./cancellations.routes");
 const { success } = require("../../utils/response");
 
 const router = express.Router();
@@ -68,5 +71,8 @@ router.use("/partner-leads", partnerLeadsRoutes);
 router.use("/learning", learningRoutes);
 router.use("/admins", adminsRoutes);
 router.use("/activity", activityRoutes);
+router.use("/credits", creditsRoutes);
+router.use("/fees", feesRoutes);
+router.use("/cancellations", cancellationsRoutes);
 
 module.exports = router;

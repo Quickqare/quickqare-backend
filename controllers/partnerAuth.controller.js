@@ -15,7 +15,7 @@ const {
 // same one MSG91 verifies — so reformatting a phone can't open a second account.
 const { toNationalPhone, INVALID_PHONE_MESSAGE } = require("../utils/phone");
 const { partnerWithSignedSelfie } = require("../utils/sensitiveFileUrl");
-const { revokeIfValid, disconnectSocketsUsingToken } = require("../utils/tokenRevocation");
+const { hashToken, revokeIfValid, disconnectSocketsUsingToken } = require("../utils/tokenRevocation");
 
 const PARTNER_TOKEN_TTL = String(process.env.PARTNER_JWT_TTL || "90d");
 const IS_PRODUCTION = String(process.env.NODE_ENV || "").toLowerCase() === "production";
@@ -31,7 +31,7 @@ const IS_PRODUCTION = String(process.env.NODE_ENV || "").toLowerCase() === "prod
 //                         recovered (fail open; emergency use only — takeover
 //                         is possible while set).
 //   "off"               — skip the check (emergency kill-switch).
-const PHONE_BINDING_MODE = String(process.env.MSG91_PHONE_BINDING || "strict").toLowerCase();
+const PHONE_BINDING_MODE = IS_PRODUCTION ? "strict" : String(process.env.MSG91_PHONE_BINDING || "strict").toLowerCase();
 
 const lastFour = (value) => {
   const d = String(value || "").replace(/\D/g, "");
@@ -135,7 +135,7 @@ exports.registerPartner = async (req, res) => {
       String(process.env.SKIP_MSG91_SERVER_VERIFY || "").toLowerCase() === "true";
 
     if (!skipServerVerify) {
-      const verification = await verifyMsg91AccessToken(accessToken);
+      const verification = await verifyMsg91AccessToken(accessToken, "partner-register");
       if (isPhoneBindingMismatch(verification, phone)) {
         return res.status(401).json({
           success: false,
@@ -224,7 +224,7 @@ exports.registerPartner = async (req, res) => {
     const token = jwt.sign(
       { id: partner._id, role: "partner" },
       process.env.JWT_SECRET,
-      { expiresIn: PARTNER_TOKEN_TTL }
+      { expiresIn: PARTNER_TOKEN_TTL, jwtid: require("crypto").randomUUID() }
     );
 
     // `select: false` on password only applies to queries — the document
@@ -239,6 +239,7 @@ exports.registerPartner = async (req, res) => {
       partner: await partnerWithSignedSelfie(safePartner),
     });
   } catch (error) {
+    if (error.statusCode === 401) return res.status(401).json({ success: false, message: error.message });
     console.error("registerPartner error:", error);
     res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
@@ -290,7 +291,7 @@ exports.loginPartner = async (req, res) => {
     const token = jwt.sign(
       { id: partner._id, role: "partner" },
       process.env.JWT_SECRET,
-      { expiresIn: PARTNER_TOKEN_TTL }
+      { expiresIn: PARTNER_TOKEN_TTL, jwtid: require("crypto").randomUUID() }
     );
 
     const safePartner = partner.toObject();
@@ -401,7 +402,7 @@ exports.verifyPartnerOtp = async (req, res) => {
     const token = jwt.sign(
       { id: partner._id, role: "partner" },
       process.env.JWT_SECRET,
-      { expiresIn: PARTNER_TOKEN_TTL }
+      { expiresIn: PARTNER_TOKEN_TTL, jwtid: require("crypto").randomUUID() }
     );
 
     const safePartner = partner.toObject();
@@ -433,9 +434,12 @@ exports.verifyPartnerPhone = async (req, res) => {
       return res.status(400).json({ success: false, message: "Phone and OTP are required" });
     }
 
+    const action = req.body.action;
+    if (!["register", "reset", "change", "login"].includes(action)) {
+      return res.status(400).json({ success: false, message: "Update the Partner app before requesting a phone proof." });
+    }
     await verifyOtpViaMsg91(phone, otp);
-
-    return res.json({ success: true, accessToken: issuePhoneProof(phone) });
+    return res.json({ success: true, accessToken: issuePhoneProof(phone, "partner-" + action) });
   } catch (error) {
     return res.status(error.statusCode || 500).json({
       success: false,
@@ -466,7 +470,7 @@ exports.exchangePartnerMsg91AccessToken = async (req, res) => {
         "true";
 
     if (!skipServerVerify) {
-      const verification = await verifyMsg91AccessToken(accessToken);
+      const verification = await verifyMsg91AccessToken(accessToken, "partner-login");
       if (isPhoneBindingMismatch(verification, phone)) {
         return res.status(401).json({
           success: false,
@@ -504,7 +508,7 @@ exports.exchangePartnerMsg91AccessToken = async (req, res) => {
     const token = jwt.sign(
       { id: partner._id, role: "partner" },
       process.env.JWT_SECRET,
-      { expiresIn: PARTNER_TOKEN_TTL }
+      { expiresIn: PARTNER_TOKEN_TTL, jwtid: require("crypto").randomUUID() }
     );
 
     const safePartner = partner.toObject();
@@ -554,7 +558,7 @@ exports.resetPartnerPasswordWithMsg91 = async (req, res) => {
         "true";
 
     if (!skipServerVerify) {
-      const verification = await verifyMsg91AccessToken(accessToken);
+      const verification = await verifyMsg91AccessToken(accessToken, "partner-reset");
       if (isPhoneBindingMismatch(verification, phone)) {
         return res.status(401).json({
           success: false,
@@ -618,7 +622,7 @@ async function confirmPartnerIdentity(req) {
   }
 
   if (accessToken) {
-    const verification = await verifyMsg91AccessToken(accessToken);
+    const verification = await verifyMsg91AccessToken(accessToken, "partner-change");
     if (isPhoneBindingMismatch(verification, req.partner.phone)) {
       return {
         ok: false,
@@ -698,8 +702,13 @@ exports.logoutPartner = async (req, res) => {
     const token =
       authHeader && authHeader.startsWith("Bearer ") ? authHeader.split(" ")[1] : null;
     if (token) {
-      await revokeIfValid(token);
+      const valid = await revokeIfValid(token);
       disconnectSocketsUsingToken(token);
+      if (valid) {
+        // A delayed logout must never detach a newer device registration.
+        await Partner.updateOne({ fcmSessionHash: hashToken(token) },
+          { $set: { fcmToken: "", isOnline: false }, $unset: { fcmSessionHash: 1 } });
+      }
     }
     return res.json({ success: true });
   } catch (error) {

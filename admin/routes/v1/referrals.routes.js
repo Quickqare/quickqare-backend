@@ -1,3 +1,4 @@
+const { decimalInput } = require("../../utils/decimalInput");
 const express = require("express");
 const router = express.Router();
 const ReferralSettings = require("../../../models/ReferralSettings");
@@ -50,6 +51,15 @@ router.get("/referral-settings", authorize(PERMISSIONS.ANALYTICS_READ), async (r
 router.put("/referral-settings", authorize(PERMISSIONS.SETTINGS_MANAGE), audit("admin.referrals.settings"), async (req, res) => {
   try {
     const updateData = pickReferralSettings(req.body);
+    for (const key of ["referrerRewardAmount", "newUserDiscountAmount", "minOrderAmount", "couponExpiryDays", "maxReferralsPerUser"]) {
+      if (updateData[key] === undefined) continue;
+      const integer = key === "couponExpiryDays" || key === "maxReferralsPerUser";
+      const value = decimalInput(updateData[key], integer ? 0 : 2);
+      if (!Number.isFinite(value) || (integer && value < 1)) {
+        return res.status(400).json({ success: false, message: `Invalid value for ${key}` });
+      }
+      updateData[key] = value;
+    }
     let settings = await ReferralSettings.findOne();
 
     if (!settings) {

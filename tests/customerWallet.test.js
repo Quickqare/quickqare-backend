@@ -28,10 +28,10 @@ const balance = async (userId) => (await UserWallet.findOne({ userId }).lean())?
 const give = (userId, amount, expiresAt = inDays(90)) =>
   addCredit({ userId, amount, reason: "referral_reward", expiresAt });
 
-async function spend(userId, billTotal, bookingId = newId()) {
+async function spend(userId, eligibleAmount, bookingId = newId()) {
   const session = await mongoose.startSession();
   try {
-    return await spendCredits({ userId, billTotal, bookingId, session });
+    return await spendCredits({ userId, eligibleAmount, bookingId, session });
   } finally {
     await session.endSession();
   }
@@ -152,5 +152,71 @@ describe("admin adjustments", () => {
 
     expect(await balance(user)).toBe(40);
     expect((await getWalletSummary(user)).nextExpiry.amount).toBe(40);
+  });
+});
+
+describe("wallet history details", () => {
+  const history = async (user) => (await getWalletSummary(user)).transactions;
+
+  test("a credit shows when it expires, and how much of it is left once part is spent", async () => {
+    const user = newId();
+    await give(user, 100, inDays(40));
+
+    const [row] = await history(user);
+    expect(row).toMatchObject({ type: "credit", amount: 100, remaining: 100 });
+    expect(new Date(row.expiresAt).getTime()).toBeGreaterThan(Date.now());
+
+    await spend(user, 200); // 20% of 200 = ₹40
+    const credit = (await history(user)).find((t) => t.type === "credit");
+    expect(credit.remaining).toBe(60);
+  });
+
+  test("a credit with no expiry, and a fully spent one, show none", async () => {
+    const user = newId();
+    await give(user, 100, null);
+    expect((await history(user))[0]).toMatchObject({ expiresAt: null, remaining: null });
+
+    const other = newId();
+    await give(other, 20, inDays(10));
+    await spend(other, 100); // takes all ₹20
+    const credit = (await history(other)).find((t) => t.type === "credit");
+    expect(credit).toMatchObject({ expiresAt: null, remaining: null });
+  });
+
+  test("spending and returning credits name the booking and its service", async () => {
+    const user = newId();
+    const bookingId = newId();
+    await give(user, 200);
+    await Booking.collection.insertOne({
+      _id: bookingId,
+      user,
+      bookingNumber: "QQ1042ABC",
+      services: [{ name: "AC repair" }, { name: "Plumbing" }],
+      status: "CANCELLED",
+      walletRestoredAt: null,
+      walletAmount: 40,
+      totalAmount: 160,
+      payment: { status: "PENDING" },
+    });
+    await UserWalletTransaction.create({ userId: user, amount: 40, type: "debit", reason: "booking_payment", bookingId });
+    await UserWallet.updateOne({ userId: user }, { $inc: { balance: -40 } });
+
+    const rows = await history(user); // reading restores the cancelled booking's credits
+    const used = rows.find((t) => t.reason === "booking_payment");
+    const returned = rows.find((t) => t.reason === "booking_refund");
+
+    for (const row of [used, returned]) {
+      expect(row.booking).toEqual({ id: String(bookingId), number: "QQ1042ABC", service: "AC repair +1 more" });
+    }
+    expect(rows.find((t) => t.reason === "referral_reward").booking).toBeNull();
+  });
+
+  test("never names someone else's booking", async () => {
+    const user = newId();
+    const bookingId = newId();
+    await Booking.collection.insertOne({ _id: bookingId, user: newId(), bookingNumber: "OTHER1", services: [{ name: "Secret" }], status: "QUEUED" });
+    await UserWalletTransaction.create({ userId: user, amount: 10, type: "debit", reason: "booking_payment", bookingId });
+
+    expect((await history(user))[0].booking).toBeNull();
   });
 });

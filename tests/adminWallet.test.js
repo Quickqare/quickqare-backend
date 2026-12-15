@@ -91,12 +91,14 @@ test.each(["OpsAdmin", "SupportAdmin", "FinanceAdmin"])("%s cannot", async (role
 
 test("a SuperAdmin sets how much of a bill credits may pay, capped at 90%", async () => {
   const token = await tokenFor("SuperAdmin");
-  const save = async (value) =>
-    (await api("PATCH", "/settings", token, { wallet: { maxPercentPerBooking: value } })).data.wallet.maxPercentPerBooking;
+  const save = async (value) => {
+    const res = await api("PATCH", "/credits/rules", token, { maxPercentPerBooking: value });
+    return res.status === 200 ? res.data.maxPercentPerBooking : res.status;
+  };
 
   expect(await save("35")).toBe(35);
-  expect(await save("")).toBe(35); // a cleared box changes nothing
-  expect(await save(150)).toBe(90);
+  expect(await save("")).toBe(400); // a cleared box is refused, not read as 0
+  expect(await save(150)).toBe(400);
   expect(await save(0)).toBe(0);
 });
 

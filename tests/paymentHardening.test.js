@@ -292,12 +292,24 @@ describe("payment attempts", () => {
     expect(fresh.status).toBe("SEARCHING");
   });
 
+  test("a late capture after extras were withdrawn is queued for refund", async () => {
+    const booking = await makeBooking({
+      status: "IN_PROGRESS", estimateStatus: "withdrawn",
+      estimatePayment: { razorpay_order_id: "order_late", status: "PENDING", totalAmount: 1050 },
+    });
+    const out = await applyCapturedPayment(capture({ id: "pay_late", order_id: "order_late", amount: 105000 }));
+    expect(out).toMatchObject({ outcome: "unmatched", reason: "stale_order" });
+    expect((await PaymentOrder.findOne({ orderId: "order_late" })).refundStatus).toBe("PENDING");
+    expect((await Booking.findById(booking._id)).estimatePayment.status).not.toBe("PAID");
+  });
+
   test("estimate: only a CAPTURED payment marks it paid and tells the partner", async () => {
     const partner = new mongoose.Types.ObjectId();
     const booking = await makeBooking({
       status: "IN_PROGRESS",
       partner,
       payment: { status: "PAID", razorpay_payment_id: "pay_main", razorpay_order_id: "order_main" },
+      estimateStatus: "approved",
       estimatePayment: { razorpay_order_id: "order_est", status: "PENDING", totalAmount: 1050 },
     });
     const emitted = [];

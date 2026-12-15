@@ -3,6 +3,7 @@ const userAuth = require("../middlewares/userAuth");
 const {
   listApplicableCoupons,
   validateCouponForAmount,
+  parseLines,
 } = require("../services/coupon.service");
 
 /* =====================================================
@@ -26,6 +27,10 @@ router.get("/available", userAuth.optional, async (req, res) => {
     const coupons = await listApplicableCoupons({
       amount,
       serviceIds,
+      // Line amounts let a service-limited coupon be estimated on its services
+      // only; includeLocked asks for coupons the cart is a little short of.
+      lines: parseLines(req.query.lines),
+      includeLocked: req.query.includeLocked === "1",
       customerId: req.user?._id || null,
     });
 
@@ -63,7 +68,9 @@ router.post("/apply", userAuth, async (req, res) => {
     const customerId = req.user?._id || null;
     const serviceIds = Array.isArray(req.body.serviceIds) ? req.body.serviceIds : [];
 
-    const result = await validateCouponForAmount({ code, amount, customerId, serviceIds });
+    const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+
+    const result = await validateCouponForAmount({ code, amount, customerId, serviceIds, lines });
 
     return res.json({
       success: true,

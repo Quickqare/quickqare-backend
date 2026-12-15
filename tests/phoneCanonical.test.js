@@ -191,7 +191,7 @@ describe("partner accounts are keyed on the canonical number", () => {
       name: "Someone Else",
       phone: "+91 98765 43210",
       password: "Secret123",
-      accessToken: issuePhoneProof("9876543210"),
+      accessToken: issuePhoneProof("9876543210", "partner-register"),
     });
     expect(res.statusCode).toBe(400);
     expect(res.body.message).toBe("Partner already exists");
@@ -205,7 +205,7 @@ describe("partner accounts are keyed on the canonical number", () => {
 
     const exchange = await call(exchangePartnerMsg91AccessToken, {
       phone: "919876543210",
-      accessToken: issuePhoneProof("9876543210"),
+      accessToken: issuePhoneProof("9876543210", "partner-login"),
     });
     expect(exchange.statusCode).toBe(200);
     expect(String(exchange.body.partner._id)).toBe(String(partner._id));

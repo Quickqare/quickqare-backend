@@ -149,7 +149,7 @@ test("team flow: steps are idempotent for the second partner and a finished memb
 });
 
 test("the customer's phone is shown during a job and withheld once it's finished", async () => {
-  const active = await makeBooking({ status: "PARTNER_ACCEPTED", partner: tech._id });
+  const active = await makeBooking({ status: "PARTNER_ACCEPTED", partner: tech._id, scheduledStartAt: new Date() });
   const completed = await makeBooking({ status: "COMPLETED", partner: tech._id });
   const cancelled = await makeBooking({ status: "CANCELLED", partner: tech._id });
 
@@ -158,7 +158,7 @@ test("the customer's phone is shown during a job and withheld once it's finished
   expect(byId.get(String(completed._id)).customerPhone).toBe("");
   expect(byId.get(String(cancelled._id)).customerPhone).toBe("");
   // The rest of the job record stays for the partner's history.
-  expect(byId.get(String(completed._id)).customerName).toBe("Asha");
+  expect(byId.get(String(completed._id))).toMatchObject({ customerName: "Customer", address: "", customerLatitude: null });
 });
 
 test("on a team job the phone is withheld only from the member who has finished", async () => {
@@ -196,4 +196,102 @@ test("a customer cancellation reaches the partner as job_cancelled", async () =>
   } finally {
     delete global.io;
   }
+});
+
+test("offers and future visits only disclose the area", async () => {
+  for (const status of ["ASSIGNED", "CONFIRMED", "PARTNER_ACCEPTED"]) {
+    await makeBooking({ status, partner: tech._id, scheduledStartAt: new Date(Date.now() + 86400000) });
+  }
+  const jobs = await jobsFor(tech);
+  expect(jobs).toHaveLength(3);
+  for (const job of jobs) expect(job).toMatchObject({
+    pincode: "700016", customerName: "Customer", customerPhone: "", customerLatitude: null,
+    customerLongitude: null, address: "", houseDetails: null, landmark: null,
+  });
+});
+
+test("tracking uses only a recent point from this trip, never the matching location", async () => {
+  const { getPartnerLiveLocation } = require("../controllers/booking.controller");
+  const booking = await makeBooking({ status: "PARTNER_ACCEPTED", partner: tech._id });
+  const other = await makeBooking({ status: "CONFIRMED", partner: tech._id });
+  const read = async (b) => (await call(getPartnerLiveLocation, { user, params: { bookingId: b._id } })).body;
+  expect((await read(booking)).trackingAvailable).toBe(false);
+  await call(markOnTheWay, asPartner(tech, booking._id, { latitude: 22.5, longitude: 88.4 }));
+  expect((await read(booking)).partnerLocation).toEqual({ latitude: 22.5, longitude: 88.4, updatedAt: expect.any(Date) });
+  expect((await read(other)).trackingAvailable).toBe(false);
+  await Booking.updateOne({ _id: booking._id }, { additionalPartners: [helper._id] });
+  await require("../services/tripLocation").publishTripPoint(booking._id, helper._id, 22, 88, new Date());
+  expect(await require("mongoose").model("TripPoint").exists({ _id: helper._id })).toBeNull();
+  await Booking.updateOne({ _id: booking._id }, { partner: helper._id });
+  expect((await read(booking)).trackingAvailable).toBe(false);
+  await Booking.updateOne({ _id: booking._id }, { partner: tech._id, status: "ARRIVED" });
+  expect((await read(booking)).trackingAvailable).toBe(false);
+  await Booking.updateOne({ _id: booking._id }, { status: "ON_THE_WAY" });
+  await require("mongoose").model("TripPoint").updateOne({ _id: tech._id }, { updatedAt: new Date(Date.now() - 180000) });
+  expect((await read(booking)).trackingAvailable).toBe(false);
+});
+
+test("logout detaches only this session's push registration", async () => {
+  const { logoutPartner } = require("../controllers/partnerAuth.controller");
+  const { hashToken, isTokenRevoked } = require("../utils/tokenRevocation");
+  const jwt = require("jsonwebtoken");
+  const oldSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "local-test-only";
+  try {
+    const session = (jwtid) => jwt.sign({ id: tech._id, role: "partner" }, process.env.JWT_SECRET, { expiresIn: "1h", jwtid });
+    const current = session("current");
+    const logout = token => call(logoutPartner, { headers: { authorization: "Bearer " + token } });
+    await Partner.updateOne({ _id: tech._id }, { fcmToken: "test-device", fcmSessionHash: hashToken(current) });
+    await logout(session("previous"));
+    expect((await Partner.findById(tech._id)).fcmToken).toBe("test-device");
+    await logout(current);
+    expect(await isTokenRevoked(current)).toBe(true);
+    expect((await Partner.findById(tech._id)).fcmToken).toBe("");
+  } finally {
+    if (oldSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = oldSecret;
+  }
+});
+
+test("approval is not capture, including after reconnect and a failed payment", async () => {
+  const booking = await makeBooking({ partner: tech._id, status: "IN_PROGRESS", estimateStatus: "pending", estimateTotal: 300, estimateVersion: 1 });
+  const { respondToEstimate } = require("../controllers/booking.controller");
+  const respond = version => call(respondToEstimate, { user, params: { bookingId: booking._id }, body: { approved: true, version } });
+  const complete = () => call(completeBooking, asPartner(tech, booking._id));
+  expect((await complete()).statusCode).toBe(409);
+  expect((await respond(2)).statusCode).toBe(409);
+  expect((await respond(1)).statusCode).toBe(200);
+  for (const status of ["NONE", "PENDING", "FAILED"]) {
+    await Booking.updateOne({ _id: booking._id }, { "estimatePayment.status": status });
+    expect((await jobsFor(tech))[0].estimate).toMatchObject({ version: 1, amount: 300, status: "approved", paymentStatus: status });
+    expect((await complete()).statusCode).toBe(409);
+  }
+  const withdraw = partner => call(require("../controllers/partner.controller").withdrawEstimate, { partner, body: { bookingId: booking._id, version: 1 } });
+  expect((await withdraw(helper)).statusCode).toBe(409);
+  expect((await withdraw(tech)).statusCode).toBe(200);
+  expect((await complete()).statusCode).toBe(200);
+});
+
+test("paid extras cannot be removed", async () => {
+  const booking = await makeBooking({ partner: tech._id, status: "IN_PROGRESS", estimateStatus: "approved", estimateTotal: 300, estimatePayment: { status: "PAID" } });
+  const res = await call(require("../controllers/partner.controller").withdrawEstimate, { partner: tech, body: { bookingId: booking._id, version: 1 } });
+  expect(res.statusCode).toBe(409);
+  expect((await jobsFor(tech))[0].estimate.paymentStatus).toBe("PAID");
+  expect((await call(completeBooking, asPartner(tech, booking._id))).statusCode).toBe(200);
+});
+
+test("closure requires fresh proof, a clear wallet and removes profile fields", async () => {
+  const { deletePartnerAccount } = require("../controllers/partner.controller");
+  const close = currentPassword => call(deletePartnerAccount, { partner: tech, body: { currentPassword } });
+  const id = tech._id;
+  await Partner.updateOne({ _id: id }, { currentAddress: "Test", dateOfBirth: new Date(), fcmToken: "test" });
+  expect((await close("wrong")).statusCode).toBe(403);
+  const Wallet = require("../models/PartnerWallet");
+  await Wallet.updateOne({ partnerId: id }, { pendingBalance: 12 });
+  expect((await close("Secret123")).statusCode).toBe(409);
+  await Wallet.updateOne({ partnerId: id }, { pendingBalance: 0 });
+  expect((await close("Secret123")).body.receipt).toBe(String(id));
+  const row = await Partner.findById(id).select("+password +closureCleanupPending").lean();
+  expect(row.isDeleted).toBe(true);
+  for (const k of ["currentAddress", "dateOfBirth", "location", "password", "closureCleanupPending"]) expect(row[k]).toBeUndefined();
 });

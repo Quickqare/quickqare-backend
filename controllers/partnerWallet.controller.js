@@ -245,6 +245,9 @@ exports.requestWithdrawal = async (req, res) => {
 
     // Withdrawals only ever go to an admin-verified payout account.
     const payoutAccount = await PartnerPayoutAccount.findOne({ partnerId }).lean();
+    if (req.confirmedRevision !== undefined && req.confirmedRevision !== (payoutAccount?.revision ?? 0)) {
+      return res.status(409).json({ message: "Payout account changed. Confirm the destination again." });
+    }
     if (!payoutAccount) {
       return res.status(400).json({
         success: false,
@@ -321,11 +324,15 @@ exports.requestWithdrawal = async (req, res) => {
       });
     }
     const withdrawal = placed.withdrawal;
+    require("../services/pushNotification.service").notifyPartner(partnerId, {
+      type: "WITHDRAWAL_REQUESTED", title: "Withdrawal requested",
+      body: "INR " + amount.toFixed(2) + " requested. Contact support if you did not request this.",
+    });
 
     res.status(201).json({
       success: true,
       message: "Withdrawal request submitted. It will be processed within 2–3 business days.",
-      withdrawal,
+      withdrawal: { _id: withdrawal._id, status: withdrawal.status, amount },
     });
   } catch (error) {
     console.error("Request withdrawal error:", error);
@@ -350,7 +357,8 @@ exports.creditWallet = async ({
 
   const walletBucket = String(bucket || "withdrawable").toLowerCase();
   const txnStatus = walletBucket === "pending" ? "pending" : "success";
-  const isJobPayment = Boolean(bookingId) && reason === "job_payment";
+  // job_payment and cancellation_compensation are each paid at most once per booking.
+  const isJobPayment = Boolean(bookingId) && (reason === "job_payment" || reason === "cancellation_compensation");
 
   /*
    * Idempotency for job payments.
@@ -365,7 +373,7 @@ exports.creditWallet = async ({
     const existingTxn = await WalletTransaction.findOne({
       partnerId,
       bookingId,
-      reason: "job_payment",
+      reason,
     });
     if (existingTxn) return;
 

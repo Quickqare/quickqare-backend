@@ -29,8 +29,60 @@ const buildCouponDiscount = (coupon, amount) => {
   };
 };
 
-const serializeCoupon = (coupon, amount) => {
-  const { discount, finalAmount } = buildCouponDiscount(coupon, amount);
+// A coupon is public unless it names customers (one via assignedTo, e.g. a
+// referral reward, or several via assignedUsers, chosen by an admin).
+const isPersonalCoupon = (coupon) =>
+  Boolean(coupon.assignedTo) || (Array.isArray(coupon.assignedUsers) && coupon.assignedUsers.length > 0);
+
+const canCustomerSeeCoupon = (coupon, customerId) => {
+  if (!isPersonalCoupon(coupon)) return true;
+  if (!customerId) return false;
+  const id = String(customerId);
+  if (coupon.assignedTo && String(coupon.assignedTo) === id) return true;
+  return (coupon.assignedUsers || []).some((u) => String(u) === id);
+};
+
+/** Cart lines as [{ serviceId, amount }], dropping anything that isn't a usable line. */
+const normalizeLines = (lines) =>
+  (Array.isArray(lines) ? lines : [])
+    .map((line) => ({ serviceId: String(line?.serviceId || ""), amount: Number(line?.amount) }))
+    .filter((line) => line.serviceId && Number.isFinite(line.amount) && line.amount > 0);
+
+/** Lines from a query string: "serviceId:amount,serviceId:amount". */
+const parseLines = (raw) =>
+  normalizeLines(
+    String(raw || "")
+      .split(",")
+      .filter(Boolean)
+      .map((part) => {
+        const [serviceId, amount] = part.split(":");
+        return { serviceId, amount };
+      })
+  );
+
+const restrictedTo = (coupon) =>
+  Array.isArray(coupon.applicableServices) && coupon.applicableServices.length > 0
+    ? new Set(coupon.applicableServices.map(String))
+    : null;
+
+/**
+ * The part of the cart a coupon discounts. A coupon limited to certain services
+ * takes its discount off those services only; one for every service, or a caller
+ * that sent no line amounts (an older app), discounts the whole cart.
+ */
+const eligibleAmountFor = (coupon, amount, lines = []) => {
+  const allowed = restrictedTo(coupon);
+  const cart = normalizeLines(lines);
+  if (!allowed || cart.length === 0) return Math.max(roundAmount(amount), 0);
+  const eligible = cart.filter((line) => allowed.has(line.serviceId)).reduce((sum, line) => sum + line.amount, 0);
+  return Math.min(Math.max(roundAmount(eligible), 0), Math.max(roundAmount(amount), 0));
+};
+
+const serializeCoupon = (coupon, amount, lines = []) => {
+  const baseAmount = Math.max(roundAmount(amount), 0);
+  const eligibleAmount = eligibleAmountFor(coupon, baseAmount, lines);
+  const { discount } = buildCouponDiscount(coupon, eligibleAmount);
+  const finalAmount = roundAmount(baseAmount - discount);
 
   return {
     _id: coupon._id,
@@ -43,7 +95,15 @@ const serializeCoupon = (coupon, amount) => {
     usageLimit: coupon.usageLimit ?? null,
     usedCount: Number(coupon.usedCount || 0),
     perUserLimit: Number(coupon.perUserLimit || 1),
+    // Only this customer (or a chosen few) can see it, e.g. a reward or a gift.
+    personal: isPersonalCoupon(coupon),
     estimatedDiscount: discount,
+    // The part of the cart the discount is worked out on (all of it unless the
+    // coupon is limited to certain services).
+    eligibleAmount,
+    // false = shown but not usable yet; shortBy is how much more to add.
+    eligible: baseAmount >= Number(coupon.minAmount || 0),
+    shortBy: Math.max(roundAmount(Number(coupon.minAmount || 0) - baseAmount), 0),
     finalAmount,
     displayText:
       coupon.discountType === "flat"
@@ -54,7 +114,10 @@ const serializeCoupon = (coupon, amount) => {
   };
 };
 
-const validateCouponForAmount = async ({ code, amount, customerId = null, serviceIds = [] }) => {
+const validateCouponForAmount = async ({ code, amount, customerId = null, serviceIds = [], lines = [] }) => {
+  const cartLines = normalizeLines(lines);
+  // The cart's services: as sent, or read off the lines when only those came.
+  if (!serviceIds?.length && cartLines.length) serviceIds = cartLines.map((line) => line.serviceId);
   const normalizedCode = normalizeCode(code);
   const baseAmount = Number(amount || 0);
 
@@ -75,11 +138,11 @@ const validateCouponForAmount = async ({ code, amount, customerId = null, servic
     isActive: true,
   });
 
-  // A personal coupon (e.g. a referral reward) is redeemable only by the
-  // customer it was issued to — anyone else, or a caller with no customer, gets
-  // the same answer as an unknown code, so the check can't confirm a guess.
-  const isOtherCustomersCoupon =
-    coupon && coupon.assignedTo && String(coupon.assignedTo) !== String(customerId || "");
+  // A personal coupon (a referral reward, or one an admin made for chosen
+  // customers) is redeemable only by those customers — anyone else, or a caller
+  // with no customer, gets the same answer as an unknown code, so the check
+  // can't confirm a guess.
+  const isOtherCustomersCoupon = coupon && !canCustomerSeeCoupon(coupon, customerId);
 
   if (!coupon || isOtherCustomersCoupon) {
     const err = new Error("Invalid coupon");
@@ -170,18 +233,22 @@ const validateCouponForAmount = async ({ code, amount, customerId = null, servic
     }
   }
 
-  const { discount, finalAmount } = buildCouponDiscount(coupon, baseAmount);
+  const eligibleAmount = eligibleAmountFor(coupon, baseAmount, cartLines);
+  const { discount } = buildCouponDiscount(coupon, eligibleAmount);
+  const finalAmount = roundAmount(Math.max(baseAmount - discount, 0));
 
   return {
     coupon,
     discount,
     finalAmount,
-    response: serializeCoupon(coupon, baseAmount),
+    response: serializeCoupon(coupon, baseAmount, cartLines),
   };
 };
 
-const listApplicableCoupons = async ({ amount, serviceIds = [], customerId = null }) => {
+const listApplicableCoupons = async ({ amount, serviceIds = [], customerId = null, lines = [], includeLocked = false }) => {
   const baseAmount = Number(amount || 0);
+  const cartLines = normalizeLines(lines);
+  if (!serviceIds?.length && cartLines.length) serviceIds = cartLines.map((line) => line.serviceId);
 
   if (!Number.isFinite(baseAmount) || baseAmount <= 0) {
     return [];
@@ -191,16 +258,22 @@ const listApplicableCoupons = async ({ amount, serviceIds = [], customerId = nul
   // coupons. Other customers' personal coupons are never listed — this feed is
   // public, and it used to hand out every referral reward code to anyone.
   // (`assignedTo: null` also matches coupons created before the field existed.)
+  const noOneChosen = { $or: [{ assignedUsers: { $exists: false } }, { assignedUsers: { $size: 0 } }] };
   const coupons = await Coupon.find({
     isActive: true,
-    assignedTo: customerId ? { $in: [null, customerId] } : null,
+    $or: [
+      { assignedTo: null, ...noOneChosen },
+      ...(customerId ? [{ assignedTo: customerId }, { assignedUsers: customerId }] : []),
+    ],
   })
     .sort({ createdAt: -1 })
     .lean();
 
   return coupons
     .filter((coupon) => !coupon.expiresAt || new Date(coupon.expiresAt) >= new Date())
-    .filter((coupon) => baseAmount >= Number(coupon.minAmount || 0))
+    // Below the minimum: hidden for older apps, shown greyed out ("add ₹X more")
+    // to apps that ask for them with includeLocked.
+    .filter((coupon) => includeLocked || baseAmount >= Number(coupon.minAmount || 0))
     .filter(
       (coupon) =>
         !coupon.usageLimit ||
@@ -214,8 +287,11 @@ const listApplicableCoupons = async ({ amount, serviceIds = [], customerId = nul
       const allowed = coupon.applicableServices.map((id) => String(id));
       return serviceIds.some((id) => allowed.includes(String(id)));
     })
-    .map((coupon) => serializeCoupon(coupon, baseAmount))
+    .map((coupon) => serializeCoupon(coupon, baseAmount, cartLines))
     .sort((a, b) => {
+      // Usable coupons first, then the ones a little more spend would unlock.
+      if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+      if (!a.eligible) return Number(a.shortBy || 0) - Number(b.shortBy || 0);
       const discountDiff = Number(b.estimatedDiscount || 0) - Number(a.estimatedDiscount || 0);
       if (discountDiff !== 0) return discountDiff;
       return new Date(a.expiry).getTime() - new Date(b.expiry).getTime();
@@ -263,6 +339,9 @@ const recordCouponRedemption = async ({
 
 module.exports = {
   normalizeCode,
+  canCustomerSeeCoupon,
+  parseLines,
+  eligibleAmountFor,
   buildCouponDiscount,
   serializeCoupon,
   validateCouponForAmount,

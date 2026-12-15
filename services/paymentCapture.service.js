@@ -175,7 +175,8 @@ async function applyEstimateCapture(resolved, payment, { signature } = {}) {
   }
 
   const updated = await Booking.findOneAndUpdate(
-    { _id: booking._id, "estimatePayment.status": { $ne: "PAID" } },
+    { _id: booking._id, status: "IN_PROGRESS", estimateStatus: "approved",
+      "estimatePayment.totalAmount": est.totalAmount, "estimatePayment.status": { $ne: "PAID" } },
     {
       $set: {
         "estimatePayment.status": "PAID",
@@ -189,7 +190,8 @@ async function applyEstimateCapture(resolved, payment, { signature } = {}) {
   );
 
   if (!updated) {
-    const fresh = await Booking.findById(booking._id).select("estimatePayment").lean();
+    const fresh = await Booking.findById(booking._id).select("estimateStatus estimatePayment").lean();
+    if (fresh?.estimateStatus === "withdrawn") return markUnmatched(resolved, payment, "stale_order");
     if (fresh?.estimatePayment?.razorpay_payment_id !== payment.id) {
       return markUnmatched(resolved, payment, "duplicate_payment");
     }
@@ -199,10 +201,12 @@ async function applyEstimateCapture(resolved, payment, { signature } = {}) {
 
   await markOrderPaid(resolved.orderId, payment);
   // Only now — with the money captured — is the partner told to go ahead.
-  if (global.io && updated.partner) {
-    global.io.to(`partner_${updated.partner}`).emit("estimate_paid", {
-      bookingId: updated._id.toString(),
-    });
+  if (global.io) {
+    for (const id of new Set([updated.partner, ...(updated.additionalPartners || [])].filter(Boolean).map(String))) {
+      global.io.to("partner_" + id).emit("estimate_paid", {
+        bookingId: updated._id.toString(), version: updated.estimateVersion || 1,
+      });
+    }
   }
   return { outcome: "estimate_paid", booking: updated };
 }

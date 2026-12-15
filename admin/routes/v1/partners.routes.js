@@ -1,3 +1,4 @@
+const { decimalInput } = require("../../utils/decimalInput");
 const express = require("express");
 const mongoose = require("mongoose");
 const Partner = require("../../../models/Partner");
@@ -52,6 +53,7 @@ router.get("/", async (req, res) => {
     const where = { isDeleted: { $ne: true } };
     if (status === "PENDING" || status === "APPROVED" || status === "REJECTED") {
       where.approvalStatus = status;
+      where.isBlocked = { $ne: true };
     }
     if (status === "BLOCKED") {
       where.isBlocked = true;
@@ -67,8 +69,13 @@ router.get("/", async (req, res) => {
       ];
     }
 
+    const availability = asSingleString(req.query.availability);
+    if (availability === "online") where.isOnline = true;
+    else if (availability === "offline") where.isOnline = { $ne: true };
+    else if (availability) return fail(res, 400, "VALIDATION_ERROR", "Invalid availability");
+    const direction = req.query.sort === "oldest" ? 1 : -1;
     const [partners, total] = await Promise.all([
-      Partner.find(where).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      Partner.find(where).sort({ createdAt: direction, _id: direction }).skip(skip).limit(limit).lean(),
       Partner.countDocuments(where),
     ]);
 
@@ -240,7 +247,7 @@ router.get("/:id/stats", async (req, res) => {
     }
 
     const partner = await Partner.findById(partnerId)
-      .select("name phone email gender rating activeJobs maxJobsLimit currentPincode serviceAreas serviceCategories skillTier isOnline approvalStatus isBlocked plan commissionPercent subscriptionActive createdAt location assignedHubId mehendiSpecializations selfieUrl selfieVerificationStatus selfieRejectionReason services")
+      .select("name phone email gender rating activeJobs maxJobsLimit currentPincode serviceAreas serviceCategories skillTier isOnline approvalStatus isBlocked plan commissionPercent subscriptionActive createdAt location assignedHubId mehendiSpecializations selfieUrl selfieVerificationStatus selfieRejectionReason services minLeadDays availableFrom")
       .populate("assignedHubId", "name city state")
       .lean();
     if (!partner) {
@@ -357,6 +364,19 @@ router.get("/:id", async (req, res) => {
   }
 });
 
+const photoPresent = { $type: "string", $regex: /\S/ };
+async function approvalFilter(partnerId, status) {
+  const filter = { _id: partnerId, isDeleted: { $ne: true } };
+  if (status === "APPROVED") {
+    const settings = await require("../../models/AdminSetting").findOne().select("partnerSelfieRequired").lean();
+    if (settings?.partnerSelfieRequired) {
+      filter.selfieUrl = photoPresent;
+      filter.selfieVerificationStatus = "APPROVED";
+    }
+  }
+  return filter;
+}
+
 router.patch("/:id/selfie-verification", audit("admin.partners.selfie_verification"), async (req, res) => {
   try {
     const partnerId = asSingleString(req.params.id);
@@ -373,8 +393,8 @@ router.patch("/:id/selfie-verification", audit("admin.partners.selfie_verificati
       return fail(res, 400, "VALIDATION_ERROR", "reason is required when rejecting a selfie", null, { requestId: req.requestId });
     }
 
-    const updated = await Partner.findByIdAndUpdate(
-      partnerId,
+    const updated = await Partner.findOneAndUpdate(
+      { _id: partnerId, isDeleted: { $ne: true }, selfieUrl: photoPresent },
       {
         $set: {
           selfieVerificationStatus: status,
@@ -384,6 +404,9 @@ router.patch("/:id/selfie-verification", audit("admin.partners.selfie_verificati
       { new: true }
     ).select("name selfieUrl selfieVerificationStatus selfieRejectionReason").lean();
 
+    if (!updated && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true } })) {
+      return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "Upload and approve the current partner selfie first.", null, { requestId: req.requestId });
+    }
     if (!updated) {
       return fail(res, 404, "NOT_FOUND", "Partner not found", null, { requestId: req.requestId });
     }
@@ -417,8 +440,8 @@ router.patch("/:id/approval", audit("admin.partners.approval"), async (req, res)
       });
     }
 
-    const updated = await Partner.findByIdAndUpdate(
-      partnerId,
+    const updated = await Partner.findOneAndUpdate(
+      await approvalFilter(partnerId, status),
       {
         $set: {
           approvalStatus: status,
@@ -430,6 +453,9 @@ router.patch("/:id/approval", audit("admin.partners.approval"), async (req, res)
       { new: true }
     ).lean();
 
+    if (!updated && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true } })) {
+      return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "Upload and approve the current partner selfie first.", null, { requestId: req.requestId });
+    }
     if (!updated) {
       return fail(res, 404, "NOT_FOUND", "Partner not found", null, { requestId: req.requestId });
     }
@@ -455,8 +481,8 @@ router.patch("/:id/status", audit("admin.partners.status"), async (req, res) => 
       });
     }
 
-    const updated = await Partner.findByIdAndUpdate(
-      partnerId,
+    const updated = await Partner.findOneAndUpdate(
+      await approvalFilter(partnerId, status),
       {
         $set: {
           approvalStatus: status === "BLOCKED" ? "APPROVED" : status,
@@ -467,6 +493,9 @@ router.patch("/:id/status", audit("admin.partners.status"), async (req, res) => 
       { new: true }
     ).lean();
 
+    if (!updated && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true } })) {
+      return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "Upload and approve the current partner selfie first.", null, { requestId: req.requestId });
+    }
     if (!updated) {
       return fail(res, 404, "NOT_FOUND", "Partner not found", null, { requestId: req.requestId });
     }
@@ -489,7 +518,7 @@ router.patch("/:id/status", audit("admin.partners.status"), async (req, res) => 
 router.patch("/:id/commission", audit("admin.partners.commission"), async (req, res) => {
   try {
     const partnerId = asSingleString(req.params.id);
-    const commissionPercent = Number(req.body.commissionPercent);
+    const commissionPercent = decimalInput(req.body.commissionPercent);
     if (!partnerId || !mongoose.Types.ObjectId.isValid(partnerId)) {
       return fail(res, 400, "INVALID_ID", "Invalid partner id", null, { requestId: req.requestId });
     }

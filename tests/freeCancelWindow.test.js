@@ -109,6 +109,24 @@ describe("how long the window is", () => {
     expect(f.freeCancelUntil.getTime()).toBe(NOW + 60 * MINUTE);
   });
 
+  test("the window shrinks with the notice: at most a quarter of the time before the slot", async () => {
+    // 4 h grace, slot 20 min away: 5 minutes, never past the slot.
+    const f = await fields(mergedFrom({ allBookingsWindowMinutes: 240 }), 20 / 60);
+    expect(f.freeCancelUntil.getTime()).toBe(NOW + 5 * MINUTE);
+    // 30 min grace, slot 3 h away: a quarter is 45 min, so the full 30 min stands.
+    const g = await fields(mergedFrom({ allBookingsWindowMinutes: 30 }), 3);
+    expect(g.freeCancelUntil.getTime()).toBe(NOW + 30 * MINUTE);
+    // 30 min grace, slot 40 min away: 10 minutes.
+    const h = await fields(mergedFrom({ allBookingsWindowMinutes: 30 }), 40 / 60);
+    expect(h.freeCancelUntil.getTime()).toBe(NOW + 10 * MINUTE);
+  });
+
+  test("a slot that is already due gets no window", async () => {
+    const f = await fields(mergedFrom({ allBookingsWindowMinutes: 240 }), 0);
+    expect(f.freeCancelUntil).toBeNull();
+    expect((await fields(mergedFrom({ allBookingsWindowMinutes: 240 }), -1)).freeCancelUntil).toBeNull();
+  });
+
   test("no window configured → none", async () => {
     const f = await fields(mergedFrom({}, { windowMinutes: 0 }), 2);
     expect(f.freeCancelUntil).toBeNull();
@@ -135,6 +153,26 @@ describe("when the window closes", () => {
   test("closes once they're on the way, unless the service keeps it open", () => {
     expect(isFreeCancelActive({ ...open, status: "ON_THE_WAY", freeCancelEndsOnPartnerDeparture: true })).toBe(false);
     expect(isFreeCancelActive({ ...open, status: "ON_THE_WAY", freeCancelEndsOnPartnerDeparture: false })).toBe(true);
+  });
+
+  test("closed once the slot start has passed, even if freeCancelUntil is later (old bookings)", () => {
+    const b = {
+      freeCancelUntil: new Date(Date.now() + 3 * HOUR),
+      scheduledStartAt: new Date(Date.now() - MINUTE),
+      status: "CONFIRMED",
+    };
+    expect(isFreeCancelActive(b)).toBe(false);
+  });
+
+  test("with the assigned rule, it closes once a professional is assigned", () => {
+    const rule = { ...open, freeCancelEndsOnPartnerAssigned: true };
+    expect(isFreeCancelActive({ ...rule, status: "PENDING_ASSIGNMENT" })).toBe(true);
+    expect(isFreeCancelActive({ ...rule, status: "SEARCHING" })).toBe(true);
+    for (const status of ["ASSIGNED", "CONFIRMED", "PARTNER_ACCEPTED", "ON_THE_WAY"]) {
+      expect(isFreeCancelActive({ ...rule, status })).toBe(false);
+    }
+    // Without the rule an assigned booking keeps its window.
+    expect(isFreeCancelActive({ ...open, status: "CONFIRMED" })).toBe(true);
   });
 
   test("closes when the time runs out", () => {
@@ -302,6 +340,24 @@ describe("cancelling", () => {
     const b = await makeBooking({ status: "ON_THE_WAY", freeCancelEndsOnPartnerDeparture: false });
     const res = await cancel(b);
     expect(res.body.refund.percent).toBe(100);
+  });
+
+  test("slot already started but stored window runs later: normal tier, not free", async () => {
+    const b = await makeBooking({
+      scheduledStartAt: new Date(Date.now() - 5 * MINUTE),
+      freeCancelUntil: new Date(Date.now() + 3 * HOUR),
+    });
+    const res = await cancel(b);
+    expect(res.body.refund.percent).not.toBe(100);
+    expect((await Booking.findById(b._id)).cancelledInFreeWindow).toBe(false);
+  });
+
+  test("a cancel the tiers would have refunded in full is not counted as a free cancel", async () => {
+    const start = new Date(Date.now() + 3 * 24 * HOUR);
+    const b = await makeBooking({ scheduledStartAt: start });
+    const res = await cancel(b);
+    expect(res.body.refund.percent).toBe(100);
+    expect((await Booking.findById(b._id)).cancelledInFreeWindow).toBe(false);
   });
 
   test("window over: normal tier", async () => {

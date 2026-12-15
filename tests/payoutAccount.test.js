@@ -262,7 +262,7 @@ test("the admin list shows full details for checking", async () => {
   });
 });
 
-test("deleting the partner account removes the payout details but keeps an open withdrawal's snapshot", async () => {
+test("an open withdrawal blocks closure and retains the payout destination", async () => {
   const { deletePartnerAccount } = require("../controllers/partner.controller");
   await fundWallet(1000);
   await save(BANK);
@@ -270,10 +270,10 @@ test("deleting the partner account removes the payout details but keeps an open 
   await withdraw(500);
 
   const res = mockRes();
-  await deletePartnerAccount({ partner: { _id: partnerId }, body: {} }, res);
-  expect(res.statusCode).toBe(200);
-
-  expect(await PartnerPayoutAccount.countDocuments({ partnerId })).toBe(0);
+  await deletePartnerAccount({ partner: { _id: partnerId }, body: { currentPassword: "Secret123" } }, res);
+  expect(res.statusCode).toBe(409);
+  expect(res.body.code).toBe("UNSETTLED_FUNDS");
+  expect(await PartnerPayoutAccount.countDocuments({ partnerId })).toBe(1);
   const pending = await Withdrawal.findOne({ partnerId, status: "PENDING" }).lean();
   expect(decryptField(pending.bankDetails.accountNumber)).toBe("123456789012");
 });
@@ -460,4 +460,19 @@ test("rejection whose refund write fails stays REJECTED and the cron returns the
 
   expect((await walletNow()).withdrawableBalance).toBe(1000);
   expect((await Withdrawal.findById(w._id).lean()).bookkeepingDone).toBe(true);
+});
+
+test("an old confirmed revision cannot replace a newer account or withdraw to it", async () => {
+  await fundWallet(1000);
+  await save(BANK);
+  await save(UPI);
+  await verifyCurrent();
+  const req = { partner: { _id: partnerId }, confirmedRevision: 1 };
+  const change = mockRes();
+  await savePayoutAccount({ ...req, body: BANK }, change);
+  expect(change.statusCode).toBe(409);
+  const payout = mockRes();
+  await requestWithdrawal({ ...req, body: { amount: 500 } }, payout);
+  expect(payout.statusCode).toBe(409);
+  expect(await Withdrawal.countDocuments({ partnerId })).toBe(0);
 });

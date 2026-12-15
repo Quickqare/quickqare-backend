@@ -65,13 +65,15 @@ async function book(extra) {
   return { stored, wallet };
 }
 
-test("with useCredits, 20% of the ₹590 bill comes from credits", async () => {
+test("with useCredits, 20% of the ₹500 service price comes from credits — not of fees and taxes", async () => {
   const { stored, wallet } = await book({ useCredits: true });
 
-  expect(stored.walletAmount).toBe(118);
-  expect(stored.totalAmount).toBe(472);
+  // ₹500 service + ₹90 GST = ₹590. 20% of 590 would be ₹118; credits cover
+  // 20% of the ₹500 only.
+  expect(stored.walletAmount).toBe(100);
+  expect(stored.totalAmount).toBe(490);
   expect(stored.gstAmount).toBe(90); // tax is on the full price
-  expect(wallet.balance).toBe(182);
+  expect(wallet.balance).toBe(200);
 });
 
 test("without it (older app versions), nothing is spent", async () => {

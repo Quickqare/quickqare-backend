@@ -1,6 +1,7 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const Coupon = require("../../../models/coupon");
+const User = require("../../../models/User");
 const CouponRedemption = require("../../models/CouponRedemption");
 const authenticateAdmin = require("../../middleware/authenticateAdmin");
 const authorize = require("../../middleware/authorize");
@@ -8,6 +9,7 @@ const audit = require("../../middleware/audit");
 const { PERMISSIONS } = require("../../constants/permissions");
 const { asSingleString, getPagination } = require("../../utils/common");
 const { success, fail } = require("../../utils/response");
+const { notifyCustomersOfCoupon } = require("../../../services/pushNotification.service");
 
 const router = express.Router();
 
@@ -40,11 +42,36 @@ function couponProblem({ discountType, discountValue, minAmount, maxDiscount, us
   return null;
 }
 
+const MAX_SELECTED_CUSTOMERS = 500;
+
+// Who may see the coupon. visibility "all" = everyone; "selected" = only the
+// customers in `assignedUsers`. Returns { ids } (possibly empty = everyone) or
+// { problem }. Returns null when the request doesn't touch visibility.
+async function readVisibility(body) {
+  if (body.visibility === undefined && body.assignedUsers === undefined) return null;
+  if (body.visibility === "all") return { ids: [] };
+  const raw = Array.isArray(body.assignedUsers) ? body.assignedUsers.map(String) : [];
+  const ids = [...new Set(raw)].filter((id) => mongoose.Types.ObjectId.isValid(id));
+  if (body.visibility === "selected" && ids.length === 0) return { problem: "Choose at least one customer, or show it to everyone" };
+  if (ids.length > MAX_SELECTED_CUSTOMERS) return { problem: `Choose up to ${MAX_SELECTED_CUSTOMERS} customers` };
+  if (ids.length) {
+    const found = await User.countDocuments({ _id: { $in: ids }, isDeleted: { $ne: true } });
+    if (found !== ids.length) return { problem: "One of the chosen customers no longer exists" };
+  }
+  return { ids };
+}
+
 router.get("/", async (req, res) => {
   try {
     const { page, pageSize, skip, limit } = getPagination(req);
     const [rows, total] = await Promise.all([
-      Coupon.find().sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      Coupon.find()
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate("assignedUsers", "name phone")
+        .populate("assignedTo", "name phone")
+        .lean(),
       Coupon.countDocuments(),
     ]);
     return success(res, rows, { requestId: req.requestId, pagination: { page, pageSize, total } });
@@ -82,9 +109,19 @@ router.post("/", audit("admin.coupons.create"), async (req, res) => {
       ? req.body.applicableServices.filter((id) => mongoose.Types.ObjectId.isValid(String(id)))
       : [];
 
-    const row = await Coupon.create({ code, ...rules, isActive: true, applicableServices });
+    const visibility = await readVisibility(req.body);
+    if (visibility?.problem) {
+      return fail(res, 400, "VALIDATION_ERROR", visibility.problem, null, { requestId: req.requestId });
+    }
 
-    return success(res, row, { requestId: req.requestId });
+    const row = await Coupon.create({
+      code, ...rules, isActive: true, applicableServices, assignedUsers: visibility?.ids || [],
+    });
+
+    // Optionally tell the chosen customers about it.
+    const notified = req.body.notify === true ? await notifyCustomersOfCoupon(visibility?.ids || [], row) : 0;
+
+    return success(res, row, { requestId: req.requestId, notified });
   } catch (error) {
     return fail(res, 500, "COUPON_CREATE_FAILED", "Unable to create coupon", error.message, {
       requestId: req.requestId,
@@ -137,6 +174,12 @@ router.patch("/:id", audit("admin.coupons.update"), async (req, res) => {
       }
     }
 
+    const visibility = await readVisibility(req.body);
+    if (visibility?.problem) {
+      return fail(res, 400, "VALIDATION_ERROR", visibility.problem, null, { requestId: req.requestId });
+    }
+    if (visibility) patch.assignedUsers = visibility.ids;
+
     if (req.body.isActive !== undefined) patch.isActive = Boolean(req.body.isActive);
     if (req.body.applicableServices !== undefined) {
       patch.applicableServices = Array.isArray(req.body.applicableServices)
@@ -149,7 +192,15 @@ router.patch("/:id", audit("admin.coupons.update"), async (req, res) => {
       return fail(res, 404, "NOT_FOUND", "Coupon not found", null, { requestId: req.requestId });
     }
 
-    return success(res, row, { requestId: req.requestId });
+    // Optionally tell customers who were just added (not the ones who already
+    // had it), as long as the coupon can actually be used.
+    let notified = 0;
+    if (req.body.notify === true && visibility?.ids?.length && row.isActive && new Date(row.expiresAt) > new Date()) {
+      const had = new Set((existing.assignedUsers || []).map(String));
+      notified = await notifyCustomersOfCoupon(visibility.ids.filter((id) => !had.has(String(id))), row);
+    }
+
+    return success(res, row, { requestId: req.requestId, notified });
   } catch (error) {
     return fail(res, 500, "COUPON_UPDATE_FAILED", "Unable to update coupon", error.message, {
       requestId: req.requestId,

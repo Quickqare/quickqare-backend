@@ -9,8 +9,7 @@
  *                                  does (a replaced selfie): "r2private:<key>",
  *                                  a public R2 URL, or a local /uploads/ URL.
  *
- * Both are best-effort: a failure is logged, never thrown — cleanup must not
- * turn a handled error (or a successful save) into a 500.
+ * Best effort by default. Account closure uses strict mode to retry failed cleanup.
  */
 const fs = require("fs");
 const path = require("path");
@@ -36,12 +35,13 @@ async function discardUploadedFile(file) {
   }
 }
 
-async function deleteStoredSensitiveFile(ref) {
+async function deleteStoredSensitiveFile(ref, { strict = false } = {}) {
   if (!ref || typeof ref !== "string") return;
   const { PRIVATE_REF_PREFIX, privateBucketName, keyFromUrl } = require("./sensitiveFileUrl");
   try {
     if (ref.startsWith(PRIVATE_REF_PREFIX)) {
       const bucket = privateBucketName();
+      if (!bucket && strict) throw new Error("Storage unavailable");
       if (bucket) await deleteObject(bucket, ref.slice(PRIVATE_REF_PREFIX.length));
       return;
     }
@@ -55,9 +55,10 @@ async function deleteStoredSensitiveFile(ref) {
     const match = /\/uploads\/([A-Za-z0-9._-]+)$/.exec(ref);
     if (match && String(process.env.USE_LOCAL_UPLOADS || "").toLowerCase() === "true") {
       await fs.promises.unlink(path.join(UPLOADS_DIR, match[1]));
-    }
+    } else if (strict) throw new Error("Unknown storage reference");
   } catch (err) {
     if (err?.code !== "ENOENT") {
+      if (strict) throw err;
       console.error("[upload-cleanup] could not remove a replaced file:", err.message);
     }
   }

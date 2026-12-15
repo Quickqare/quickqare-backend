@@ -1,6 +1,6 @@
 const jwt = require("jsonwebtoken");
 const Partner = require("../models/Partner");
-const { isTokenRevoked } = require("../utils/tokenRevocation");
+const { isTokenRevoked, hashToken } = require("../utils/tokenRevocation");
 
 // lastActiveAt is written at most this often per partner (any authenticated
 // request counts), so app activity costs ~one small write per few minutes.
@@ -65,6 +65,7 @@ module.exports = async (req, res, next) => {
     if (partner.isBlocked || partner.isDeleted) {
       return res.status(403).json({
         success: false,
+        code: "PARTNER_ACCOUNT_DISABLED",
         message: "Your account has been blocked",
       });
     }
@@ -81,6 +82,18 @@ module.exports = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: "Your password was changed. Please log in again.",
+      });
+    }
+
+    /* =====================
+       SIGNED OUT (LOGOUT)
+       A token handed back at POST /api/partner/auth/logout stays dead even
+       though its signature and expiry are still valid.
+    ===================== */
+    if (await isTokenRevoked(token)) {
+      return res.status(401).json({
+        success: false,
+        message: "Your session has ended. Please log in again.",
       });
     }
 
@@ -103,23 +116,12 @@ module.exports = async (req, res, next) => {
     }
 
     /* =====================
-       SIGNED OUT (LOGOUT)
-       A token handed back at POST /api/partner/auth/logout stays dead even
-       though its signature and expiry are still valid.
-    ===================== */
-    if (await isTokenRevoked(token)) {
-      return res.status(401).json({
-        success: false,
-        message: "Your session has ended. Please log in again.",
-      });
-    }
-
-    /* =====================
        ATTACH PARTNER CONTEXT
        partnerTokenIssuedAt lets sensitive actions (password change) require
        a recent sign-in.
     ===================== */
     req.partner = partner;
+    req.partnerSessionHash = hashToken(token);
     req.partnerTokenIssuedAt = Number(decoded.iat) || 0;
 
     next();

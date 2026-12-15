@@ -36,7 +36,7 @@ async function resolveUser(req) {
   try {
     decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch {
-    return { status: 401, message: "Invalid or expired token" };
+    return { status: 401, code: "SESSION_INVALID", message: "Invalid or expired token" };
   }
 
   /* =====================
@@ -45,7 +45,7 @@ async function resolveUser(req) {
   const userId = decoded.id || decoded.userId;
 
   if (!userId) {
-    return { status: 401, message: "Invalid token payload" };
+    return { status: 401, code: "SESSION_INVALID", message: "Invalid token payload" };
   }
 
   /* =====================
@@ -70,7 +70,7 @@ async function resolveUser(req) {
      90-day expiry.
   ===================== */
   if (await isTokenRevoked(token)) {
-    return { status: 401, message: "Your session has ended. Please log in again." };
+    return { status: 401, code: "SESSION_REVOKED", message: "Your session has ended. Please log in again." };
   }
 
   /* =====================
@@ -79,7 +79,7 @@ async function resolveUser(req) {
   const user = await User.findById(userId).select("-password");
 
   if (!user) {
-    return { status: 401, message: "User not found" };
+    return { status: 401, code: "SESSION_INVALID", message: "User not found" };
   }
 
   /* =====================
@@ -91,17 +91,17 @@ async function resolveUser(req) {
   if (user.status === "BLOCKED") {
     return {
       status: 403,
-      message: "Your account has been blocked. Please contact support.",
+      code: "ACCOUNT_BLOCKED", message: "Your account has been blocked. Please contact support.",
     };
   }
 
   // A deleted (anonymised) account never comes back, even if its status is
   // later flipped to ACTIVE — its old tokens must stay dead.
   if (user.isDeleted) {
-    return { status: 401, message: "This account has been deleted." };
+    return { status: 401, code: "ACCOUNT_DELETED", message: "This account has been deleted." };
   }
 
-  return { user };
+  return { user, issuedAt: decoded.iat };
 }
 
 /* =====================================================
@@ -115,6 +115,7 @@ async function userAuth(req, res, next) {
       return res.status(result.status).json({
         success: false,
         message: result.message,
+        ...(result.code && { code: result.code }),
       });
     }
 
@@ -122,6 +123,7 @@ async function userAuth(req, res, next) {
        ATTACH USER CONTEXT
     ===================== */
     req.user = result.user;
+    req.customerIssuedAt = result.issuedAt;
 
     next();
   } catch (err) {

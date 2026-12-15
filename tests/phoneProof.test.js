@@ -48,3 +48,12 @@ describe("phone proof", () => {
     await expect(verifyAccessToken(expired)).rejects.toThrow();
   });
 });
+
+test("partner proofs are action-specific and consumed at most once", async () => {
+  const proof = issuePhoneProof("9876543210", "partner-reset");
+  await expect(verifyAccessToken(proof)).rejects.toMatchObject({ statusCode: 401 });
+  await expect(verifyAccessToken(proof, "partner-register")).rejects.toMatchObject({ statusCode: 401 });
+  const attempts = await Promise.allSettled([1, 2].map(() => verifyAccessToken(proof, "partner-reset")));
+  expect(attempts.filter(x => x.status === "fulfilled")).toHaveLength(1);
+  await expect(verifyAccessToken(issuePhoneProof("9876543210"), "partner-reset")).rejects.toMatchObject({ statusCode: 401 });
+});

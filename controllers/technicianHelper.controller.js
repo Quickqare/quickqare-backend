@@ -1,3 +1,4 @@
+const { visitDetailsAllowed } = require("../utils/visitPrivacy");
 const Partner = require("../models/Partner");
 const Booking = require("../models/Booking");
 const TechnicianHelper = require("../models/TechnicianHelper");
@@ -492,6 +493,7 @@ exports.listHelperJobs = async (req, res) => {
 
     const jobs = bookings.map((b) => {
       // Whoever is at the address: the account holder, or the person they booked for.
+      const visible = visitDetailsAllowed(b);
       const contact = jobContact(b, b.user);
       return {
         bookingId: String(b._id),
@@ -500,11 +502,11 @@ exports.listHelperJobs = async (req, res) => {
         serviceCategory: b.serviceCategory || "",
         scheduledDate: b.scheduledDate,
         scheduledTime: b.scheduledTime || "",
-        address: b.address || "",
+        address: visible ? b.address || "" : "",
         pincode: b.pincode || "",
-        customerName: contact.name,
+        customerName: visible ? contact.name : "Customer",
         // Withheld once the job is done — same rule as the partner job list.
-        customerPhone: b.status === "COMPLETED" ? "" : contact.phone,
+        customerPhone: visible ? contact.phone : "",
         technicianName: b.partner?.name || "",
         technicianPhone: b.partner?.phone || "",
       };

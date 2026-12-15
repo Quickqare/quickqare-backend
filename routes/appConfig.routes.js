@@ -18,6 +18,8 @@ const iconAnimStyle = (v) => {
   return ICON_ANIM_STYLES.includes(v) ? v : "bob";
 };
 
+const { DEFAULT_CUSTOMER_CANCEL_REASONS: DEFAULT_CANCEL_REASONS } = require("../utils/cancelReasons");
+
 const DEFAULT_THEME = {
   isActive: false,
   themeName: "default",
@@ -60,6 +62,11 @@ router.get("/", async (_req, res) => {
       cancellation: {
         freeCancelLimit:     Number(settings?.cancellation?.freeCancelLimit ?? 3),
         freeCancelLimitDays: Number(settings?.cancellation?.freeCancelLimitDays ?? 30),
+        freeCancelEndsOnAssign: settings?.cancellation?.freeCancelEndsOnAssign === true,
+        // What a customer picks from when cancelling (admin: Cancellations).
+        customerReasons: Array.isArray(settings?.cancellation?.customerReasons) && settings.cancellation.customerReasons.length
+          ? settings.cancellation.customerReasons
+          : DEFAULT_CANCEL_REASONS,
       },
       referral: {
         isEnabled:             Boolean(referralSettings?.isEnabled ?? true),

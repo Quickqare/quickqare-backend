@@ -41,9 +41,12 @@ const userWalletTransactionSchema = new mongoose.Schema(
       type: String,
       enum: [
         "referral_reward",
+        "signup_bonus",
+        "bulk_grant",
         "adjustment",
         "booking_payment",
         "booking_refund",
+        "cancellation_credit",
         "expired",
       ],
       required: true,
@@ -112,6 +115,18 @@ const userWalletTransactionSchema = new mongoose.Schema(
     },
   },
   { timestamps: true }
+);
+
+// A sign-up bonus is given once per customer, and a bulk grant once per
+// customer per campaign: the database refuses a second one, so a retry or a
+// double click can never pay twice.
+userWalletTransactionSchema.index(
+  { userId: 1, reason: 1 },
+  { unique: true, partialFilterExpression: { reason: "signup_bonus" } }
+);
+userWalletTransactionSchema.index(
+  { userId: 1, referenceId: 1 },
+  { unique: true, partialFilterExpression: { reason: "bulk_grant" } }
 );
 
 module.exports = mongoose.model("UserWalletTransaction", userWalletTransactionSchema);
