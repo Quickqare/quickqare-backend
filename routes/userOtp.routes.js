@@ -34,7 +34,7 @@ router.post(
 router.post("/verify-otp", authLimiter, phoneOtpVerifyLimiter, verifyOtp);
 router.post("/verify-phone", authLimiter, phoneOtpVerifyLimiter, verifyPhone);
 router.post("/msg91/exchange", authLimiter, phoneOtpVerifyLimiter, exchangeMsg91AccessToken);
-router.get("/me", userAuth, getMe);
+router.get("/me", userAuth.anonymousProbe, userAuth, getMe);
 router.post("/logout", logout);
 
 module.exports = router;

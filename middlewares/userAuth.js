@@ -152,4 +152,24 @@ userAuth.optional = async function optionalUserAuth(req, _res, next) {
   next();
 };
 
+/* =====================================================
+   ANONYMOUS SESSION PROBE
+   The website asks GET /api/auth/me?optional=1 on every page load to learn
+   whether anyone is signed in. A visitor who sent NO credentials at all is a
+   normal answer ({ user: null }), not an auth failure. Anything that carries a
+   token or cookie, valid or not, falls through to userAuth unchanged.
+===================================================== */
+userAuth.anonymousProbe = function anonymousProbe(req, res, next) {
+  if (req.query.optional !== "1" || req.headers.authorization) return next();
+  let cookieToken;
+  try {
+    cookieToken = readCookie(req.headers.cookie, USER_TOKEN_COOKIE);
+  } catch {
+    return next(); // malformed cookie header: let userAuth reject it
+  }
+  if (cookieToken) return next();
+  res.set("Cache-Control", "no-store");
+  return res.json({ success: true, user: null });
+};
+
 module.exports = userAuth;
