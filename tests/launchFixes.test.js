@@ -141,8 +141,11 @@ describe("a retried checkout", () => {
   const unpaid = () => Booking.countDocuments({ user: user._id, status: "PENDING_PAYMENT" });
 
   test("gets the same slot again, however many times", async () => {
+    // Each attempt changes the cart (a different address), so each is a new checkout
+    // that replaces the last; an identical repeat is returned as the same booking
+    // instead (tests/checkoutIdempotency.test.js).
     for (let attempt = 1; attempt <= 5; attempt += 1) {
-      expect((await pay()).statusCode).toBe(201);
+      expect((await pay({ address: `${attempt} Park Street` })).statusCode).toBe(201);
     }
     expect(await unpaid()).toBe(1);
     expect(await Booking.countDocuments({ user: user._id, cancelReason: "Replaced by a new checkout" })).toBe(4);

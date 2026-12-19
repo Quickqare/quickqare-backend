@@ -89,7 +89,9 @@ describe("unpaid-booking limit", () => {
     const pad = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   };
+  let checkoutCount = 0;
   const checkout = async () => {
+    checkoutCount += 1; // a different address each time: an identical repeat is replayed, not a new checkout
     const res = mockRes();
     await createBooking(
       {
@@ -100,7 +102,7 @@ describe("unpaid-booking limit", () => {
           scheduledDate: inTwoDays(),
           scheduledTime: "10:00",
           pincode: "700016",
-          address: "12 Park Street",
+          address: `${checkoutCount} Park Street`,
           location: { type: "Point", coordinates: [88.3525, 22.5526] },
         },
       },

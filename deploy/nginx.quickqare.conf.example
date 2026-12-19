@@ -59,7 +59,7 @@ server {
     # JSON body the apps parse. Intercepting 503 here would replace that JSON
     # with HTML and break the in-app maintenance banners.
     proxy_intercept_errors on;
-    error_page 502 504 = 503 @maintenance;
+    error_page 502 504 =503 @maintenance;
 
     location / {
         proxy_pass http://127.0.0.1:4000;

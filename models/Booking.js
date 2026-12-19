@@ -320,6 +320,11 @@ const bookingSchema = new mongoose.Schema(
     /* ======================
        PAYMENT
     ====================== */
+    // Identity of the cart this unpaid booking was made for (utils/checkoutKey).
+    openCheckoutKey: { type: String, default: undefined, select: false },
+    // Short-lived claim while one request opens the Razorpay order (payment.controller).
+    orderClaimUntil: { type: Date, default: undefined, select: false },
+
     payment: {
       razorpay_payment_id: {
         type: String,
@@ -1068,6 +1073,17 @@ bookingSchema.index({ additionalPartners: 1, status: 1, scheduledDate: 1 });
 bookingSchema.index({ status: 1, scheduledStartAt: 1 });
 bookingSchema.index({ createdAt: 1 });
 bookingSchema.index({ refundStatus: 1, refundAttempts: 1 });
+
+// One OPEN checkout per identical cart (see utils/checkoutKey). Partial, so a
+// booking drops out of the index the moment it leaves PENDING_PAYMENT (paid,
+// cancelled, expired) - no code path has to clear the key.
+bookingSchema.index(
+  { user: 1, openCheckoutKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: "PENDING_PAYMENT", openCheckoutKey: { $type: "string" } },
+  }
+);
 
 /* ======================
    PRE-SAVE: AUTO-GENERATE BOOKING NUMBER

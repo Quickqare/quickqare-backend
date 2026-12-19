@@ -32,6 +32,7 @@ const express = require("express");
 const http = require("http");
 const mongoose = require("mongoose");
 const cors = require("cors");
+const { corsDeniedError, handleCorsDenied } = require("./middlewares/corsDenied");
 const helmet = require("helmet");
 const path = require("path");
 const qs = require("qs");
@@ -116,7 +117,7 @@ const corsOptions = {
       return callback(null, true);
     }
 
-    return callback(new Error(`CORS blocked for origin ${origin}`));
+    return callback(corsDeniedError());
   },
   credentials: true,
 };
@@ -136,6 +137,7 @@ app.set("query parser", (str) => sanitizeInPlace(qs.parse(str)));
 
 app.use(helmet());
 app.use(cors(corsOptions));
+app.use(handleCorsDenied);
 
 // Razorpay webhook MUST be mounted before express.json() so its handler
 // receives the raw request body — signature verification runs over the exact

@@ -43,7 +43,8 @@ router.get("/referral-settings", authorize(PERMISSIONS.ANALYTICS_READ), async (r
     }
     return res.json({ success: true, data: settings });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 });
 
@@ -71,7 +72,8 @@ router.put("/referral-settings", authorize(PERMISSIONS.SETTINGS_MANAGE), audit("
 
     return res.json({ success: true, data: settings });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 });
 
@@ -108,7 +110,8 @@ router.get("/", authorize(PERMISSIONS.ANALYTICS_READ), async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 });
 
@@ -147,7 +150,8 @@ router.get("/referral-stats", authorize(PERMISSIONS.ANALYTICS_READ), async (req,
 
     return res.json({ success: true, data: result });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 });
 
@@ -177,7 +181,8 @@ router.get("/user-wallets", authorize(PERMISSIONS.ANALYTICS_READ), async (req, r
       },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 });
 
@@ -211,7 +216,8 @@ router.get("/user-wallet-transactions", authorize(PERMISSIONS.ANALYTICS_READ), a
       },
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
   }
 });
 

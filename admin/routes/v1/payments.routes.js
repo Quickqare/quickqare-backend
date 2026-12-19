@@ -478,7 +478,7 @@ router.patch(
 
       return success(res, withdrawal, { requestId: req.requestId });
     } catch (error) {
-      return fail(res, 500, "WITHDRAWAL_APPROVE_FAILED", error.message || "Unable to approve withdrawal", error.message, {
+      return fail(res, 500, "WITHDRAWAL_APPROVE_FAILED", "Unable to approve withdrawal", error.message, {
         requestId: req.requestId,
       });
     }

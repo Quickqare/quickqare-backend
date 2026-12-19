@@ -65,6 +65,8 @@ const {
   notifyCustomerOfBookingStatus,
 } = require("../services/pushNotification.service");
 
+const { buildCheckoutKey } = require("../utils/checkoutKey");
+
 const PAYMENT_LOCK_MINUTES = SLOT_LOCK_MINUTES;
 
 // Max concurrent unpaid (PENDING_PAYMENT, still-locked) bookings a single
@@ -235,6 +237,30 @@ exports.createBooking = async (req, res) => {
           ? "Service temporarily unavailable. Please try again later."
           : "New bookings are temporarily disabled. Please try again later.",
       });
+    }
+
+    // The same cart, slot and address already open for this customer (a double
+    // tap, a retry after a dropped connection, or the same cart sent from a
+    // second device) is ONE booking: hand the open one back instead of cancelling
+    // it and making another, so every device pays the same order.
+    const checkoutKey =
+      req.body?.scheduledDate && req.body?.scheduledTime && req.body?.pincode
+        ? buildCheckoutKey(req.user._id, req.body, req.get?.("idempotency-key") || "")
+        : null;
+    if (checkoutKey) {
+      const open = await Booking.findOne({
+        ...activeUnpaidFilter(req.user._id),
+        "payment.status": { $ne: "PAID" },
+        openCheckoutKey: checkoutKey,
+      });
+      if (open) {
+        return res.status(201).json({
+          success: true,
+          message: "Booking created. Proceed to payment.",
+          booking: open,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (req.body?.scheduledDate && req.body?.scheduledTime) {
@@ -877,6 +903,7 @@ exports.createBooking = async (req, res) => {
       lockedCapacityMinutes: estimatedDurationMinutes,
       payment: { status: "PENDING" },
       status: "PENDING_PAYMENT",
+      ...(checkoutKey ? { openCheckoutKey: checkoutKey } : {}),
       cancellationTiersSnapshot,
       cancellationPolicyTypeSnapshot: "BEFORE_SERVICE",
       ...freeCancelFields,
@@ -952,6 +979,48 @@ exports.createBooking = async (req, res) => {
       });
     } catch (reserveError) {
       const code = reserveError?.statusCode || 500;
+      // Lost a race with an identical concurrent request: it won the unique
+      // open-checkout key. Return ITS booking (same cart, same order) rather than
+      // an error. A stale unpaid booking with an expired lock is released so the
+      // retry can proceed.
+      if (reserveError?.code === 11000 && checkoutKey && /openCheckoutKey/.test(String(reserveError.message))) {
+        const winner = await Booking.findOne({
+          user: req.user._id,
+          status: "PENDING_PAYMENT",
+          "payment.status": { $ne: "PAID" },
+          openCheckoutKey: checkoutKey,
+        });
+        if (winner && winner.lockedUntil && winner.lockedUntil.getTime() > Date.now()) {
+          return res.status(201).json({
+            success: true,
+            message: "Booking created. Proceed to payment.",
+            booking: winner,
+            idempotentReplay: true,
+          });
+        }
+        if (winner) {
+          const expired = await Booking.updateOne(
+            { _id: winner._id, status: "PENDING_PAYMENT", "payment.status": { $ne: "PAID" } },
+            {
+              $set: {
+                status: "CANCELLED",
+                "payment.status": "FAILED",
+                cancelledBy: "system",
+                cancelledAt: new Date(),
+                cancelReason: "Payment window expired",
+              },
+            }
+          );
+          if (expired.modifiedCount) {
+            await releaseSlotCapacityByBookingId(winner._id, { releaseReason: "payment_order_expired" });
+          }
+        }
+        return res.status(409).json({
+          success: false,
+          retryable: true,
+          message: "Your previous checkout was just refreshed. Please try again.",
+        });
+      }
       if (code === 429) {
         return res.status(429).json({ success: false, message: UNPAID_LIMIT_MESSAGE });
       }

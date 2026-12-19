@@ -199,6 +199,9 @@ router.post(
       return success(res, await walletView(customerId), { requestId: req.requestId });
     } catch (error) {
       if (error.statusCode === 400) return invalid(error.message);
+      if (error.code === "DUPLICATE_ADJUSTMENT") {
+        return fail(res, 409, error.code, error.message, null, { requestId: req.requestId });
+      }
       return fail(res, 500, "CUSTOMER_WALLET_FAILED", "Unable to update credits", error.message, {
         requestId: req.requestId,
       });

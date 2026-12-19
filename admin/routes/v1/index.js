@@ -33,10 +33,14 @@ const creditsRoutes = require("./credits.routes");
 const feesRoutes = require("./fees.routes");
 const cancellationsRoutes = require("./cancellations.routes");
 const { success } = require("../../utils/response");
+const { publicContentWatcher } = require("../../../services/webRebuild.service");
 
 const router = express.Router();
 
 router.use(requestContext);
+// After a successful ADMIN change to public site content (services, categories, policies, contact/social/theme settings)
+// ask the web repo to rebuild the prerendered pages. Observes only; off unless WEB_REBUILD_ENABLED=true.
+router.use(publicContentWatcher);
 
 router.get("/health", (req, res) => {
   return success(res, { ok: true, module: "admin-v1" }, { requestId: req.requestId });

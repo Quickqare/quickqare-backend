@@ -8,8 +8,11 @@ async function sendAdminTwoFaCode(toEmail, code, expiresMinutes = 5) {
   await resend.emails.send({
     from: FROM,
     to: toEmail,
-    subject: `${code} — Your QuickQare Admin Login Code`,
+    subject: "Your QuickQare Admin login code",
+    // The hidden first line is what inboxes and lock screens show as the preview,
+    // padded so they don't run on into the code.
     html: `
+      <div style="display:none;max-height:0;overflow:hidden;">Open this email to see your login code.${"&#847;&zwnj;&nbsp;".repeat(120)}</div>
       <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:32px 24px;background:#f9fafb;border-radius:12px;">
         <div style="text-align:center;margin-bottom:28px;">
           <div style="display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;background:#0A0A0A;border-radius:10px;">

@@ -7,6 +7,9 @@ const { reconcilePaidOrder } = require("../services/paymentCapture.service");
    CREATE RAZORPAY ORDER
    (UPDATED FOR MULTI-SERVICE BOOKINGS)
 ===================================================== */
+const ORDER_CLAIM_MS = 20 * 1000;
+const ORDER_CLAIM_WAIT_MS = Number(process.env.ORDER_CLAIM_WAIT_MS || 6000);
+
 exports.createOrder = async (req, res) => {
   try {
     const AdminSetting = require("../admin/models/AdminSetting");
@@ -115,14 +118,52 @@ exports.createOrder = async (req, res) => {
        recorded (PaymentOrder), so a capture on any of them still finds this
        booking. toPaise rounds — Razorpay rejects non-integer paise amounts.
     ===================== */
-    const opened = await openOrder({
-      razorpay: getRazorpay(),
-      bookingId: booking._id,
-      purpose: "booking",
-      currentOrderId: booking.payment?.razorpay_order_id,
-      amountPaise: toPaise(booking.totalAmount),
-      receipt: `booking_${booking._id}`,
-    });
+    // Two requests for the same booking at once (a double tap, or two devices)
+    // would each find no open order and each create one. Only the request that
+    // wins this short claim opens an order; the others wait for it and then
+    // reuse that order (openOrder fetches the booking's current order).
+    const claimed = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        $or: [{ orderClaimUntil: { $exists: false } }, { orderClaimUntil: null }, { orderClaimUntil: { $lte: new Date() } }],
+      },
+      { $set: { orderClaimUntil: new Date(Date.now() + ORDER_CLAIM_MS) } },
+      { new: false }
+    ).select("_id");
+    let currentOrderId = booking.payment?.razorpay_order_id;
+    if (!claimed) {
+      const deadline = Date.now() + ORDER_CLAIM_WAIT_MS;
+      let fresh = null;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        fresh = await Booking.findById(booking._id).select("payment.razorpay_order_id orderClaimUntil");
+        if (!fresh?.orderClaimUntil || fresh.orderClaimUntil.getTime() <= Date.now()) break;
+      }
+      if (!fresh || (fresh.orderClaimUntil && fresh.orderClaimUntil.getTime() > Date.now()) || !fresh.payment?.razorpay_order_id) {
+        return res.status(409).json({
+          success: false,
+          retryable: true,
+          message: "Your payment is being prepared. Please try again in a moment.",
+        });
+      }
+      currentOrderId = fresh.payment.razorpay_order_id;
+    }
+
+    let opened;
+    try {
+      opened = await openOrder({
+        razorpay: getRazorpay(),
+        bookingId: booking._id,
+        purpose: "booking",
+        currentOrderId,
+        amountPaise: toPaise(booking.totalAmount),
+        receipt: `booking_${booking._id}`,
+      });
+    } finally {
+      if (claimed) {
+        await Booking.updateOne({ _id: booking._id }, { $unset: { orderClaimUntil: "" } }).catch(() => {});
+      }
+    }
 
     if (opened.paidOrder) {
       // The customer already paid this booking's order (the confirmation was

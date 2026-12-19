@@ -26,7 +26,8 @@ router.get("/:type",
         },
       });
     } catch (err) {
-      return res.status(500).json({ success: false, message: err.message });
+      console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
     }
   }
 );
@@ -60,7 +61,8 @@ router.post("/:type",
 
       return res.json({ success: true, data: policy });
     } catch (err) {
-      return res.status(500).json({ success: false, message: err.message });
+      console.error("[admin]", req.method, req.originalUrl, err);
+      return res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
     }
   }
 );

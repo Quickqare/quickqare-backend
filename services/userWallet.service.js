@@ -122,14 +122,46 @@ async function takeFromLots(userId, amount, session) {
   return sources;
 }
 
+// How long an identical admin adjustment counts as a repeat of the last one
+// (a retry after a timeout, a second tab) rather than a new decision.
+const ADJUSTMENT_REPEAT_WINDOW_MS = 2 * 60 * 1000;
+
+function duplicateAdjustmentError() {
+  const error = new Error(
+    "This exact credit change was just made for this customer. Check the balance. If you really want to do it again, change the reason or wait 2 minutes."
+  );
+  error.statusCode = 409;
+  error.code = "DUPLICATE_ADJUSTMENT";
+  return error;
+}
+
 /**
  * An admin adds credits (goodwill, promotion) or takes unspent ones back.
  * `note` is for the admin record; the customer doesn't see it. Throws with
- * statusCode 400 when removing more than the customer has.
+ * statusCode 400 when removing more than the customer has, and 409 when the
+ * same change was made for this customer in the last two minutes.
  */
 async function adjustCredits({ userId, direction, amount, note }) {
   const { expiryDays } = await getWalletSettings();
   await inTransaction(async (session) => {
+    // Write to the wallet first: two adjustments for one customer then conflict
+    // and run one after the other, so the second one sees the first below.
+    try {
+      await UserWallet.updateOne({ userId }, { $set: { lastUpdated: new Date() } }, { upsert: true, session });
+    } catch (error) {
+      if (error?.code === 11000 && !error.hasErrorLabel?.("TransientTransactionError")) throw duplicateAdjustmentError();
+      throw error;
+    }
+    const repeated = await UserWalletTransaction.exists({
+      userId,
+      reason: "adjustment",
+      type: direction === "add" ? "credit" : "debit",
+      amount,
+      description: note,
+      createdAt: { $gte: new Date(Date.now() - ADJUSTMENT_REPEAT_WINDOW_MS) },
+    }).session(session);
+    if (repeated) throw duplicateAdjustmentError();
+
     await expireCredits(userId, session);
     if (direction === "add") {
       await addCredit({

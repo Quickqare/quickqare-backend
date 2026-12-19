@@ -162,15 +162,26 @@ async function notifyPartnerOfAssignment(booking, partner) {
   }
 }
 
-// Bookings waiting on a person: paid for, but the system found no partner. They
-// stay until someone assigns one or cancels, or the 48-hour auto-refund runs.
+// Bookings waiting on a person: paid for, but either the system found no partner,
+// or a partner on the job has been blocked (blocking doesn't move their jobs, and
+// they can no longer open the app). They stay until someone reassigns or cancels.
 // Feeds the bell in the admin panel's top bar. Declared before "/:id".
+const HELD_BY_PARTNER_STATES = ["ASSIGNED", "CONFIRMED", "PARTNER_ACCEPTED", "ON_THE_WAY", "ARRIVED"];
 router.get("/alerts", async (req, res) => {
   try {
-    const where = { status: "NO_PARTNER_AVAILABLE" };
+    const blockedIds = await Partner.distinct("_id", { isBlocked: true });
+    const where = {
+      $or: [
+        { status: "NO_PARTNER_AVAILABLE" },
+        {
+          status: { $in: HELD_BY_PARTNER_STATES },
+          $or: [{ partner: { $in: blockedIds } }, { additionalPartners: { $in: blockedIds } }],
+        },
+      ],
+    };
     const [rows, count] = await Promise.all([
       Booking.find(where)
-        .select("user primaryService services scheduledDate scheduledTime scheduledStartAt totalAmount")
+        .select("status user primaryService services scheduledDate scheduledTime scheduledStartAt totalAmount")
         .populate("user", "name phone")
         .populate("primaryService", "name")
         .sort({ scheduledStartAt: 1 })
@@ -182,7 +193,9 @@ router.get("/alerts", async (req, res) => {
     const bookings = rows.map((b) => ({
       id: String(b._id),
       customer: b.user?.name || b.user?.phone || "Customer",
-      service: b.primaryService?.name || b.services?.[0]?.name || "Service",
+      service:
+        (b.status === "NO_PARTNER_AVAILABLE" ? "" : "Partner blocked, reassign: ") +
+        (b.primaryService?.name || b.services?.[0]?.name || "Service"),
       scheduledDate: b.scheduledDate,
       scheduledTime: b.scheduledTime,
       scheduledStartAt: b.scheduledStartAt || null,

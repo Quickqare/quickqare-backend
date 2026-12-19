@@ -441,7 +441,8 @@ router.patch("/:id/approval", audit("admin.partners.approval"), async (req, res)
     }
 
     const updated = await Partner.findOneAndUpdate(
-      await approvalFilter(partnerId, status),
+      // Only an approval may lift a block — a rejection must not.
+      { ...(await approvalFilter(partnerId, status)), ...(status !== "APPROVED" ? { isBlocked: { $ne: true } } : {}) },
       {
         $set: {
           approvalStatus: status,
@@ -453,6 +454,9 @@ router.patch("/:id/approval", audit("admin.partners.approval"), async (req, res)
       { new: true }
     ).lean();
 
+    if (!updated && status !== "APPROVED" && status !== "BLOCKED" && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true }, isBlocked: true })) {
+      return fail(res, 409, "PARTNER_BLOCKED", "This partner is blocked. Changing their status would unblock them. Use \"Review and unblock\" first if that is what you want.", null, { requestId: req.requestId });
+    }
     if (!updated && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true } })) {
       return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "Upload and approve the current partner selfie first.", null, { requestId: req.requestId });
     }
@@ -482,7 +486,8 @@ router.patch("/:id/status", audit("admin.partners.status"), async (req, res) => 
     }
 
     const updated = await Partner.findOneAndUpdate(
-      await approvalFilter(partnerId, status),
+      // Only APPROVED may lift a block — REJECTED / PENDING must not.
+      { ...(await approvalFilter(partnerId, status)), ...(["REJECTED", "PENDING"].includes(status) ? { isBlocked: { $ne: true } } : {}) },
       {
         $set: {
           approvalStatus: status === "BLOCKED" ? "APPROVED" : status,
@@ -493,6 +498,9 @@ router.patch("/:id/status", audit("admin.partners.status"), async (req, res) => 
       { new: true }
     ).lean();
 
+    if (!updated && status !== "APPROVED" && status !== "BLOCKED" && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true }, isBlocked: true })) {
+      return fail(res, 409, "PARTNER_BLOCKED", "This partner is blocked. Changing their status would unblock them. Use \"Review and unblock\" first if that is what you want.", null, { requestId: req.requestId });
+    }
     if (!updated && await Partner.exists({ _id: partnerId, isDeleted: { $ne: true } })) {
       return fail(res, 409, "SELFIE_REVIEW_REQUIRED", "Upload and approve the current partner selfie first.", null, { requestId: req.requestId });
     }

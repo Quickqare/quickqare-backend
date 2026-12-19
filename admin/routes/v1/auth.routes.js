@@ -97,6 +97,9 @@ async function logAuthEvent(req, action, outcome, extra = {}) {
   }
 }
 
+// Compared against when no admin has the given email. Same cost as AdminUser.hashPassword.
+const UNKNOWN_EMAIL_HASH = bcrypt.hashSync(crypto.randomBytes(32).toString("hex"), 10);
+
 router.post("/login", authLimiter, adminLoginLimiter, adminLoginDailyLimiter, async (req, res) => {
   try {
     const email = String(req.body.email || "").trim().toLowerCase();
@@ -110,6 +113,8 @@ router.post("/login", authLimiter, adminLoginLimiter, adminLoginDailyLimiter, as
 
     const admin = await AdminUser.findOne({ email, isActive: true }).select("+passwordHash");
     if (!admin) {
+      // Same work as a wrong password, so response time doesn't say which emails are admins.
+      await bcrypt.compare(password, UNKNOWN_EMAIL_HASH);
       await logAuthEvent(req, "admin.auth.login", "invalid_email", { email });
       return fail(res, 401, "INVALID_CREDENTIALS", "Invalid admin credentials", null, {
         requestId: req.requestId,
@@ -297,7 +302,7 @@ router.post("/verify-2fa", authLimiter, async (req, res) => {
       { requestId: req.requestId }
     );
   } catch (error) {
-    return fail(res, 401, "VERIFY_2FA_FAILED", "Unable to verify 2FA", error.message, {
+    return fail(res, 401, "VERIFY_2FA_FAILED", "Unable to verify 2FA", null, {
       requestId: req.requestId,
     });
   }
@@ -405,7 +410,7 @@ router.post("/refresh", authLimiter, async (req, res) => {
       { requestId: req.requestId }
     );
   } catch (error) {
-    return fail(res, 401, "REFRESH_FAILED", "Unable to refresh session", error.message, {
+    return fail(res, 401, "REFRESH_FAILED", "Unable to refresh session", null, {
       requestId: req.requestId,
     });
   }
@@ -430,7 +435,7 @@ router.post("/logout", authenticateAdmin, audit("admin.auth.logout"), async (req
 
     return success(res, { revokedAll: false }, { requestId: req.requestId });
   } catch (error) {
-    return fail(res, 400, "LOGOUT_FAILED", "Unable to logout session", error.message, {
+    return fail(res, 400, "LOGOUT_FAILED", "Unable to logout session", null, {
       requestId: req.requestId,
     });
   }

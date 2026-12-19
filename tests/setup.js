@@ -10,7 +10,7 @@ let mongo;
 
 beforeAll(async () => {
   // The refund suites exercise transaction commits and rollbacks.
-  const needsTransactions = /(?:adminHighFixes|adminMediumFixes|prelaunchMoney)\.test\.js$/.test(expect.getState().testPath);
+  const needsTransactions = /(?:adminHighFixes|adminMediumFixes|adminDecFixes|prelaunchMoney)\.test\.js$/.test(expect.getState().testPath);
   mongo = needsTransactions
     ? await MongoMemoryReplSet.create({ replSet: { count: 1 } })
     : await MongoMemoryServer.create();
